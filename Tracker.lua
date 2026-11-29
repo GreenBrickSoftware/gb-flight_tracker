@@ -3,6 +3,12 @@ local _, ns = ...
 local PENDING_TIMEOUT = 10
 local UPDATE_INTERVAL = 0.05
 local MAX_RELOAD_GAP = 1800
+local PROXIMITY_ARRIVAL_DIST = 0.015
+local PROXIMITY_DEPART_DELTA = 0.004
+local PROXIMITY_PASSBY_DIST = 0.035
+local PROXIMITY_PASSBY_DELTA = 0.010
+local MIN_SUBZONE_ELAPSED = 4
+local MIN_ZONE_JUMP_ELAPSED = 5
 
 local taxiSnapshot = nil
 local pendingFlight = nil
@@ -85,17 +91,21 @@ local function SaveReloadSnapshot(now)
 				name = s.name,
 				x = s.x,
 				y = s.y,
+				mapX = s.mapX,
+				mapY = s.mapY,
 			}
 		end
 	end
 
 	ns.db.activeFlight = {
 		stops = stopList,
+		continentMapID = activeFlight.route and activeFlight.route.continentMapID or nil,
 		elapsedAtSave = math.max(0, now - activeFlight.startTime),
 		savedEpoch = GetEpoch(),
 		earlyLandingRequested = activeFlight.earlyLandingRequested and true or false,
 		earlyLandingStopIndex = activeFlight.earlyLandingStopIndex,
 		speedMultiplier = activeFlight.speedMultiplier,
+		observedLeg = activeFlight.observedLeg or 1,
 	}
 end
 
@@ -119,7 +129,7 @@ local function TryRestoreReloadSnapshot(now)
 
 	local route = nil
 	if type(snap.stops) == "table" and #snap.stops >= 2 and ns.BuildRouteFromStops then
-		route = ns.BuildRouteFromStops(snap.stops)
+		route = ns.BuildRouteFromStops(snap.stops, snap.continentMapID)
 	end
 
 	return {
@@ -128,25 +138,225 @@ local function TryRestoreReloadSnapshot(now)
 		earlyLandingRequested = snap.earlyLandingRequested and true or false,
 		earlyLandingStopIndex = snap.earlyLandingStopIndex,
 		speedMultiplier = (type(snap.speedMultiplier) == "number" and snap.speedMultiplier > 0) and snap.speedMultiplier or nil,
+		observedLeg = (type(snap.observedLeg) == "number" and snap.observedLeg >= 1) and math.floor(snap.observedLeg) or 1,
 		restoredFromReload = true,
 	}
 end
 
-local function ComputeCurrentLeg(plan, route, elapsed)
-	local numHops = (route and route.numHops) or 1
-	if not plan or not plan.stopMarkers or #plan.stopMarkers == 0 then
-		return 1, numHops
+local function NormalizeLocation(text)
+	if type(text) ~= "string" then
+		return nil
 	end
+	local trimmed = text:match("^%s*(.-)%s*$")
+	if not trimmed or trimmed == "" then
+		return nil
+	end
+	local lower = trimmed:lower():gsub("%s+", " ")
+	local stripped = lower:gsub("^the%s+", "")
+	if stripped ~= "" then
+		return stripped
+	end
+	return lower
+end
 
-	local currentLeg = 1
-	for i = 1, #plan.stopMarkers do
-		local marker = plan.stopMarkers[i]
-		if type(marker.arrivalTime) == "number" and elapsed >= marker.arrivalTime then
-			currentLeg = i + 1
-		else
-			break
+local function LocationMatches(textA, textB)
+	local a = NormalizeLocation(textA)
+	local b = NormalizeLocation(textB)
+	if not a or not b then
+		return false
+	end
+	if a == b then
+		return true
+	end
+	if #a >= 4 and #b >= 4 then
+		if a:find(b, 1, true) or b:find(a, 1, true) then
+			return true
 		end
 	end
+	return false
+end
+
+local function MatchesStopSubZone(stop, zoneText, subZoneText, minimapText)
+	if type(stop) ~= "table" or not stop.shortName then
+		return false
+	end
+	return LocationMatches(subZoneText, stop.shortName)
+		or LocationMatches(minimapText, stop.shortName)
+		or LocationMatches(zoneText, stop.shortName)
+end
+
+local function MatchesStopZone(stop, zoneText)
+	if type(stop) ~= "table" or not stop.zoneName or not zoneText then
+		return false
+	end
+	return LocationMatches(zoneText, stop.zoneName)
+end
+
+local function GetPlayerContinentXY(continentMapID)
+	if not continentMapID or not C_Map or type(C_Map.GetPlayerMapPosition) ~= "function" then
+		return nil, nil
+	end
+	local okPos, pos = pcall(C_Map.GetPlayerMapPosition, continentMapID, "player")
+	if not okPos or type(pos) ~= "table" or type(pos.GetXY) ~= "function" then
+		return nil, nil
+	end
+	local okXY, px, py = pcall(pos.GetXY, pos)
+	if okXY and type(px) == "number" and type(py) == "number" and (px ~= 0 or py ~= 0) then
+		return px, py
+	end
+	return nil, nil
+end
+
+local function AdvanceObservedLeg(flight, completedLeg, transitionElapsed, source)
+	if not flight or not flight.route then
+		return false
+	end
+	local numHops = flight.route.numHops or 1
+	local nextLeg = math.min(completedLeg + 1, numHops)
+	if nextLeg <= (flight.observedLeg or 1) then
+		return false
+	end
+
+	flight.observedLeg = nextLeg
+	flight.legTransitions = flight.legTransitions or {}
+	if not flight.legTransitions[completedLeg] then
+		flight.legTransitions[completedLeg] = {
+			elapsed = transitionElapsed,
+			source = source,
+		}
+	end
+	return true
+end
+
+local function UpdateLiveLegProgress(now)
+	if not activeFlight or not activeFlight.route then
+		return false
+	end
+	local route = activeFlight.route
+	local numHops = route.numHops or 1
+	if numHops <= 1 then
+		return false
+	end
+
+	local observedLeg = activeFlight.observedLeg or 1
+	if observedLeg >= numHops then
+		return false
+	end
+
+	local elapsed = math.max(0, (now or GetNow()) - activeFlight.startTime)
+	local stops = route.stops
+	local stopIndex = observedLeg + 1
+	local stop = stops and stops[stopIndex]
+	local nextStop = stops and stops[stopIndex + 1]
+	if not stop then
+		return false
+	end
+
+	activeFlight.stopTrackers = activeFlight.stopTrackers or {}
+	local tracker = activeFlight.stopTrackers[stopIndex]
+	if not tracker then
+		tracker = {}
+		activeFlight.stopTrackers[stopIndex] = tracker
+	end
+
+	-- Layer A: Continent map coordinate proximity / closest-approach pass-by
+	local continentMapID = route.continentMapID
+	if not continentMapID and ns.GetPlayerContinentMapID then
+		continentMapID = ns.GetPlayerContinentMapID()
+		route.continentMapID = continentMapID
+	end
+	if continentMapID and type(stop.mapX) == "number" and type(stop.mapY) == "number" then
+		local px, py = GetPlayerContinentXY(continentMapID)
+		if px and py then
+			local dx = px - stop.mapX
+			local dy = py - stop.mapY
+			local dist = math.sqrt(dx * dx + dy * dy)
+			local distToNext = nil
+			if nextStop and type(nextStop.mapX) == "number" and type(nextStop.mapY) == "number" then
+				local ndx = px - nextStop.mapX
+				local ndy = py - nextStop.mapY
+				distToNext = math.sqrt(ndx * ndx + ndy * ndy)
+			end
+
+			if not tracker.minDist or dist < tracker.minDist then
+				tracker.minDist = dist
+				tracker.minDistAt = elapsed
+				tracker.distToNextAtMin = distToNext
+			end
+
+			if dist <= PROXIMITY_ARRIVAL_DIST then
+				tracker.nearStop = true
+			end
+
+			if tracker.nearStop and dist >= (tracker.minDist + PROXIMITY_DEPART_DELTA) then
+				return AdvanceObservedLeg(activeFlight, observedLeg, tracker.minDistAt or elapsed, "proximity")
+			end
+
+			if tracker.minDist <= PROXIMITY_PASSBY_DIST and dist >= (tracker.minDist + PROXIMITY_PASSBY_DELTA) then
+				local movingTowardNext = (not distToNext or not tracker.distToNextAtMin) or (distToNext < tracker.distToNextAtMin)
+				if movingTowardNext then
+					return AdvanceObservedLeg(activeFlight, observedLeg, tracker.minDistAt or elapsed, "proximity")
+				end
+			end
+		end
+	end
+
+	-- Layer B & C: Live subzone pass-through and entering next stop's distinct zone
+	local zoneText = SafeZoneName(GetZoneText)
+	local subZoneText = SafeZoneName(GetSubZoneText)
+	local minimapText = SafeZoneName(GetMinimapZoneText)
+
+	if activeFlight.originZoneText and zoneText and not LocationMatches(zoneText, activeFlight.originZoneText) then
+		activeFlight.leftOriginZone = true
+	end
+
+	if MatchesStopZone(stop, zoneText) then
+		tracker.enteredZone = true
+	end
+
+	-- SubZone arrival + departure (passing directly over intermediate flight master)
+	if elapsed >= MIN_SUBZONE_ELAPSED and MatchesStopSubZone(stop, zoneText, subZoneText, minimapText) then
+		if not tracker.inSubZone then
+			tracker.inSubZone = true
+			tracker.enteredSubZoneAt = elapsed
+		end
+	elseif tracker.inSubZone then
+		local passTime = tracker.enteredSubZoneAt and ((tracker.enteredSubZoneAt + elapsed) * 0.5) or elapsed
+		return AdvanceObservedLeg(activeFlight, observedLeg, passTime, "subzone")
+	end
+
+	-- Entered next stop's distinct zone (guarantees advancement even if middle stop's subzone wasn't triggered)
+	if elapsed >= MIN_ZONE_JUMP_ELAPSED and nextStop and nextStop.zoneName and zoneText then
+		if MatchesStopZone(nextStop, zoneText) and not MatchesStopZone(stop, zoneText) then
+			local originMatchesNext = activeFlight.originZoneText and MatchesStopZone(nextStop, activeFlight.originZoneText)
+			if not originMatchesNext or activeFlight.leftOriginZone or tracker.enteredZone then
+				return AdvanceObservedLeg(activeFlight, observedLeg, elapsed, "zone")
+			end
+		end
+	end
+
+	return false
+end
+
+local function ComputeCurrentLeg(plan, route, elapsed, observedLeg)
+	local numHops = (route and route.numHops) or 1
+	local currentLeg = math.max(1, tonumber(observedLeg) or 1)
+
+	if plan and plan.stopMarkers and #plan.stopMarkers > 0 then
+		local timeLeg = 1
+		for i = 1, #plan.stopMarkers do
+			local marker = plan.stopMarkers[i]
+			if type(marker.arrivalTime) == "number" and elapsed >= marker.arrivalTime then
+				timeLeg = i + 1
+			else
+				break
+			end
+		end
+		if timeLeg > currentLeg then
+			currentLeg = timeLeg
+		end
+	end
+
 	if currentLeg > numHops then
 		currentLeg = numHops
 	end
@@ -161,7 +371,7 @@ function ns.GetFlightProgress(now)
 	local elapsed = math.max(0, currentTime - activeFlight.startTime)
 	local route = activeFlight.route
 	local plan = activeFlight.plan
-	local currentLeg, numHops = ComputeCurrentLeg(plan, route, elapsed)
+	local currentLeg, numHops = ComputeCurrentLeg(plan, route, elapsed, activeFlight.observedLeg)
 
 	local originShort = (route and route.originShort) or activeFlight.fallbackOrigin or "Origin"
 	local destShort = (route and route.destShort) or "In Flight"
@@ -238,18 +448,19 @@ function ns.GetFlightProgress(now)
 				remaining = math.max(0, m.arrivalTime - elapsed)
 			end
 
+			local isPassed = (m.legIndex < currentLeg) or (type(m.arrivalTime) == "number" and elapsed >= m.arrivalTime)
 			if earlyRequested and earlyStopIndex then
 				if m.stopIndex == earlyStopIndex then
 					state = "earlyTarget"
 				elseif m.stopIndex > earlyStopIndex then
 					state = "skipped"
-				elseif type(m.arrivalTime) == "number" and elapsed >= m.arrivalTime then
+				elseif isPassed then
 					state = "passed"
 				else
 					state = "upcoming"
 				end
 			else
-				if type(m.arrivalTime) == "number" and elapsed >= m.arrivalTime then
+				if isPassed then
 					state = "passed"
 				elseif m.legIndex == currentLeg then
 					state = "next"
@@ -309,7 +520,7 @@ local function MarkEarlyLandingRequested()
 
 	local now = GetNow()
 	local elapsed = math.max(0, now - activeFlight.startTime)
-	local currentLeg = ComputeCurrentLeg(activeFlight.plan, activeFlight.route, elapsed)
+	local currentLeg = ComputeCurrentLeg(activeFlight.plan, activeFlight.route, elapsed, activeFlight.observedLeg)
 	local maxStop = (activeFlight.route and activeFlight.route.stops and #activeFlight.route.stops) or 2
 	activeFlight.earlyLandingRequested = true
 	activeFlight.earlyLandingStopIndex = math.min(currentLeg + 1, maxStop)
@@ -403,6 +614,8 @@ local function StartFlight(now, restored)
 		speedMultiplier = speedMultiplier,
 	}
 
+	local observedLeg = (restored and restored.observedLeg) or 1
+
 	activeFlight = {
 		route = route,
 		plan = plan,
@@ -410,6 +623,11 @@ local function StartFlight(now, restored)
 		earlyLandingRequested = earlyRequested,
 		earlyLandingStopIndex = earlyStopIndex,
 		speedMultiplier = speedMultiplier,
+		observedLeg = observedLeg,
+		legTransitions = {},
+		stopTrackers = {},
+		originZoneText = SafeZoneName(GetZoneText),
+		leftOriginZone = false,
 		fallbackOrigin = SafeZoneName(GetSubZoneText) or SafeZoneName(GetZoneText) or "Origin",
 	}
 
@@ -513,8 +731,13 @@ local function OnMonitorUpdate(_, elapsed)
 	updateAccumulator = 0
 
 	SyncFlightState()
-	if activeFlight and ns.UpdateTrackerDisplay then
-		ns.UpdateTrackerDisplay()
+	if activeFlight then
+		if UpdateLiveLegProgress(GetNow()) then
+			SaveReloadSnapshot(GetNow())
+		end
+		if ns.UpdateTrackerDisplay then
+			ns.UpdateTrackerDisplay()
+		end
 	end
 end
 
@@ -665,6 +888,15 @@ local function OnMonitorEvent(self, event, arg1)
 		if arg1 == "player" then
 			SyncFlightState()
 		end
+	elseif event == "ZONE_CHANGED" or event == "ZONE_CHANGED_NEW_AREA" or event == "ZONE_CHANGED_INDOORS" then
+		if activeFlight then
+			if UpdateLiveLegProgress(GetNow()) then
+				SaveReloadSnapshot(GetNow())
+			end
+			if ns.UpdateTrackerDisplay then
+				ns.UpdateTrackerDisplay()
+			end
+		end
 	elseif event == "PLAYER_ENTERING_WORLD" then
 		if ns.IsPlayerOnTaxi() then
 			SyncFlightState()
@@ -709,6 +941,9 @@ function ns.InitTracker()
 		monitorFrame:RegisterEvent("PLAYER_CONTROL_LOST")
 		monitorFrame:RegisterEvent("PLAYER_CONTROL_GAINED")
 		monitorFrame:RegisterEvent("UNIT_FLAGS")
+		monitorFrame:RegisterEvent("ZONE_CHANGED")
+		monitorFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
+		monitorFrame:RegisterEvent("ZONE_CHANGED_INDOORS")
 		monitorFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 		monitorFrame:RegisterEvent("PLAYER_LEAVING_WORLD")
 		monitorFrame:SetScript("OnEvent", OnMonitorEvent)

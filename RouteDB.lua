@@ -38,6 +38,46 @@ function ns.ShortNodeName(name)
 	return normalized
 end
 
+function ns.StopZoneName(name)
+	local normalized = NormalizeNodeName(name)
+	if not normalized then
+		return nil
+	end
+	local zonePart = normalized:match(",%s*(.+)$")
+	if zonePart and zonePart ~= "" then
+		return zonePart:match("^%s*(.-)%s*$")
+	end
+	return nil
+end
+
+function ns.GetPlayerContinentMapID()
+	if not C_Map or type(C_Map.GetBestMapForUnit) ~= "function" then
+		return nil
+	end
+	local ok, mapID = SafeCall(C_Map.GetBestMapForUnit, "player")
+	if not ok or type(mapID) ~= "number" or mapID <= 0 then
+		return nil
+	end
+	if type(C_Map.GetMapInfo) ~= "function" then
+		return mapID
+	end
+	local current = mapID
+	for _ = 1, 8 do
+		local okInfo, info = SafeCall(C_Map.GetMapInfo, current)
+		if not okInfo or type(info) ~= "table" then
+			break
+		end
+		if info.mapType == 2 then
+			return current
+		end
+		if type(info.parentMapID) ~= "number" or info.parentMapID <= 0 or info.parentMapID == current then
+			break
+		end
+		current = info.parentMapID
+	end
+	return mapID
+end
+
 function ns.BuildRouteKey(stops)
 	if type(stops) ~= "table" or #stops < 2 then
 		return nil
@@ -92,11 +132,47 @@ local function FindNearestNode(nodesBySlot, targetX, targetY)
 	return nil
 end
 
+local function EnrichNodesWithContinentCoords(snapshot, continentMapID)
+	if not continentMapID or not C_TaxiMap or type(C_TaxiMap.GetAllTaxiNodes) ~= "function" then
+		return
+	end
+	local okList, taxiNodes = SafeCall(C_TaxiMap.GetAllTaxiNodes, continentMapID)
+	if not okList or type(taxiNodes) ~= "table" then
+		return
+	end
+
+	local byName = {}
+	for _, node in pairs(snapshot.nodesBySlot) do
+		if node.name then
+			byName[node.name] = node
+		end
+	end
+
+	for _, info in ipairs(taxiNodes) do
+		if type(info) == "table" and info.position and type(info.position.GetXY) == "function" then
+			local okXY, mx, my = SafeCall(info.position.GetXY, info.position)
+			if okXY and type(mx) == "number" and type(my) == "number" then
+				local target = (info.slotIndex and snapshot.nodesBySlot[info.slotIndex]) or nil
+				if not target then
+					local name = NormalizeNodeName(info.name)
+					target = name and byName[name] or nil
+				end
+				if target then
+					target.mapX = mx
+					target.mapY = my
+				end
+			end
+		end
+	end
+end
+
 function ns.CaptureTaxiMapNodes()
+	local continentMapID = ns.GetPlayerContinentMapID()
 	local snapshot = {
 		nodesBySlot = {},
 		currentSlot = nil,
 		numNodes = 0,
+		continentMapID = continentMapID,
 	}
 
 	local okNum, numNodes = SafeCall(NumTaxiNodes)
@@ -113,6 +189,7 @@ function ns.CaptureTaxiMapNodes()
 					slot = slot,
 					name = name,
 					shortName = ns.ShortNodeName(name),
+					zoneName = ns.StopZoneName(name),
 					nodeType = okType and nodeType or nil,
 					x = (okPos and type(x) == "number") and x or nil,
 					y = (okPos and type(y) == "number") and y or nil,
@@ -123,13 +200,22 @@ function ns.CaptureTaxiMapNodes()
 				end
 			end
 		end
+		EnrichNodesWithContinentCoords(snapshot, continentMapID)
 		return snapshot
 	end
 
 	-- Optional Retail fallback if C_TaxiMap is present and NumTaxiNodes returned 0
-	if C_TaxiMap and type(C_TaxiMap.GetAllTaxiNodes) == "function" and type(GetTaxiMapID) == "function" then
-		local okMap, mapID = SafeCall(GetTaxiMapID)
-		if okMap and mapID then
+	if C_TaxiMap and type(C_TaxiMap.GetAllTaxiNodes) == "function" then
+		local mapID = nil
+		if type(GetTaxiMapID) == "function" then
+			local okMap, id = SafeCall(GetTaxiMapID)
+			if okMap and id then
+				mapID = id
+			end
+		end
+		mapID = mapID or continentMapID
+		if mapID then
+			snapshot.continentMapID = snapshot.continentMapID or mapID
 			local okList, taxiNodes = SafeCall(C_TaxiMap.GetAllTaxiNodes, mapID)
 			if okList and type(taxiNodes) == "table" then
 				for _, info in ipairs(taxiNodes) do
@@ -154,12 +240,18 @@ function ns.CaptureTaxiMapNodes()
 							slot = slot,
 							name = name,
 							shortName = ns.ShortNodeName(name),
+							zoneName = ns.StopZoneName(name),
 							nodeType = nodeType,
 							x = x,
 							y = y,
+							mapX = (mapID == continentMapID) and x or nil,
+							mapY = (mapID == continentMapID) and y or nil,
 						}
 						snapshot.numNodes = snapshot.numNodes + 1
 					end
+				end
+				if mapID ~= continentMapID and continentMapID then
+					EnrichNodesWithContinentCoords(snapshot, continentMapID)
 				end
 			end
 		end
@@ -176,8 +268,11 @@ local function CloneNode(node)
 		slot = node.slot,
 		name = node.name,
 		shortName = node.shortName or ns.ShortNodeName(node.name),
+		zoneName = node.zoneName or ns.StopZoneName(node.name),
 		x = node.x,
 		y = node.y,
+		mapX = node.mapX,
+		mapY = node.mapY,
 	}
 end
 
@@ -300,10 +395,10 @@ function ns.BuildRouteForSlot(destSlot, taxiSnapshot)
 		return nil
 	end
 
-	return ns.BuildRouteFromStops(stops)
+	return ns.BuildRouteFromStops(stops, snapshot.continentMapID)
 end
 
-function ns.BuildRouteFromStops(stops)
+function ns.BuildRouteFromStops(stops, continentMapID)
 	if type(stops) ~= "table" or #stops < 2 then
 		return nil
 	end
@@ -317,8 +412,11 @@ function ns.BuildRouteFromStops(stops)
 				cleanStops[#cleanStops + 1] = {
 					name = name,
 					shortName = ns.ShortNodeName(name),
+					zoneName = (type(s) == "table" and s.zoneName) or ns.StopZoneName(name),
 					x = type(s) == "table" and s.x or nil,
 					y = type(s) == "table" and s.y or nil,
+					mapX = type(s) == "table" and s.mapX or nil,
+					mapY = type(s) == "table" and s.mapY or nil,
 				}
 			end
 		end
@@ -351,6 +449,7 @@ function ns.BuildRouteFromStops(stops)
 		dest = cleanStops[#cleanStops].name,
 		destShort = cleanStops[#cleanStops].shortName,
 		numHops = #legs,
+		continentMapID = continentMapID,
 	}
 end
 
@@ -1013,6 +1112,42 @@ function ns.RecordFlightCompletion(flight, observedDuration, landedZone, landedS
 
 	-- Multi-hop full completion: record exact route duration
 	SaveRouteDuration(route.routeKey, actualDuration)
+
+	-- Record any accurately observed intermediate leg transitions (from proximity or subzone pass)
+	if type(flight.legTransitions) == "table" then
+		local prevElapsed = 0
+		local prevValid = true
+		for i = 1, #legs do
+			if i < #legs then
+				local tr = flight.legTransitions[i]
+				if type(tr) == "table" and type(tr.elapsed) == "number" and (tr.source == "proximity" or tr.source == "subzone") then
+					if prevValid then
+						local segObserved = tr.elapsed - prevElapsed
+						local segBase = RoundTenths(segObserved * mult)
+						if segBase >= MIN_VALID_DURATION and segBase < actualDuration then
+							local existing = ns.db.legs and ns.db.legs[legs[i].from] and ns.db.legs[legs[i].from][legs[i].to]
+							if not existing or existing.estimated then
+								SaveLegDuration(legs[i].from, legs[i].to, segBase, false)
+							end
+						end
+					end
+					prevElapsed = tr.elapsed
+					prevValid = true
+				else
+					prevValid = false
+				end
+			elseif prevValid and prevElapsed > 0 then
+				local finalObserved = observedDuration - prevElapsed
+				local finalBase = RoundTenths(finalObserved * mult)
+				if finalBase >= MIN_VALID_DURATION and finalBase < actualDuration then
+					local existing = ns.db.legs and ns.db.legs[legs[i].from] and ns.db.legs[legs[i].from][legs[i].to]
+					if not existing or existing.estimated then
+						SaveLegDuration(legs[i].from, legs[i].to, finalBase, false)
+					end
+				end
+			end
+		end
+	end
 
 	-- Check player-observed vs unobserved legs
 	local observedSum = 0
