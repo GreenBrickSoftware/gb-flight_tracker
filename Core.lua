@@ -88,6 +88,7 @@ local function PrintSlashHelp()
 	print("  /gbft reset - Reset frame position and scale to defaults")
 	print("  /gbft scale <0.7-1.5> - Set frame scale (e.g. /gbft scale 1.1)")
 	print("  /gbft stop - Request early landing at the next flight stop")
+	print("  /gbft export - Open copyable export popup for learned flight routes")
 	print("  /gbft clear - Clear learned flight route timings")
 end
 
@@ -137,6 +138,10 @@ local function HandleSlashCommand(input)
 	elseif command == "stop" then
 		if ns.RequestEarlyLanding then
 			ns.RequestEarlyLanding()
+		end
+	elseif command == "export" then
+		if ns.ShowExportPopup then
+			ns.ShowExportPopup()
 		end
 	elseif command == "clear" then
 		if ns.ClearLearnedRoutes then

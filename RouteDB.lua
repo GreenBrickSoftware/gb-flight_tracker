@@ -354,30 +354,92 @@ function ns.BuildRouteFromStops(stops)
 	}
 end
 
-function ns.GetLegRecord(fromNode, toNode)
-	if not ns.db or type(ns.db.legs) ~= "table" then
+local DEFAULT_ROUTE_SEP = " -> "
+
+local function IsValidSeedDuration(val)
+	return type(val) == "number" and val >= MIN_VALID_DURATION and val <= MAX_VALID_DURATION
+end
+
+local function LookupSeedLeg(fromNode, toNode)
+	if type(ns.DefaultRoutes) ~= "table" or not fromNode or not toNode then
 		return nil
 	end
-	local fromMap = ns.db.legs[fromNode]
-	if type(fromMap) ~= "table" then
-		return nil
+
+	local flatKey = fromNode .. DEFAULT_ROUTE_SEP .. toNode
+	local seedDur = ns.DefaultRoutes[flatKey]
+	if IsValidSeedDuration(seedDur) then
+		return {
+			duration = RoundTenths(seedDur),
+			samples = 0,
+			estimated = false,
+			seeded = true,
+		}
 	end
-	local rec = fromMap[toNode]
-	if type(rec) == "table" and type(rec.duration) == "number" and rec.duration >= MIN_VALID_DURATION then
-		return rec
+
+	-- Optional nested-table support: ns.DefaultRoutes[fromNode][toNode]
+	local nested = ns.DefaultRoutes[fromNode]
+	if type(nested) == "table" and IsValidSeedDuration(nested[toNode]) then
+		return {
+			duration = RoundTenths(nested[toNode]),
+			samples = 0,
+			estimated = false,
+			seeded = true,
+		}
 	end
+
 	return nil
 end
 
-function ns.GetRouteRecord(routeKey)
-	if not routeKey or not ns.db or type(ns.db.routes) ~= "table" then
+local function LookupSeedRoute(routeKey)
+	if type(ns.DefaultRoutes) ~= "table" or type(routeKey) ~= "string" then
 		return nil
 	end
-	local rec = ns.db.routes[routeKey]
-	if type(rec) == "table" and type(rec.duration) == "number" and rec.duration >= MIN_VALID_DURATION then
-		return rec
+
+	local arrowKey = routeKey:gsub("|", DEFAULT_ROUTE_SEP)
+	local seedDur = ns.DefaultRoutes[arrowKey]
+	if not IsValidSeedDuration(seedDur) then
+		seedDur = ns.DefaultRoutes[routeKey]
 	end
+	if IsValidSeedDuration(seedDur) then
+		return {
+			duration = RoundTenths(seedDur),
+			samples = 0,
+			seeded = true,
+		}
+	end
+
 	return nil
+end
+
+function ns.GetLegRecord(fromNode, toNode)
+	local estimatedRec = nil
+	if ns.db and type(ns.db.legs) == "table" then
+		local fromMap = ns.db.legs[fromNode]
+		if type(fromMap) == "table" then
+			local rec = fromMap[toNode]
+			if type(rec) == "table" and type(rec.duration) == "number" and rec.duration >= MIN_VALID_DURATION then
+				if not rec.estimated then
+					return rec
+				end
+				estimatedRec = rec
+			end
+		end
+	end
+	local seeded = LookupSeedLeg(fromNode, toNode)
+	if seeded then
+		return seeded
+	end
+	return estimatedRec
+end
+
+function ns.GetRouteRecord(routeKey)
+	if routeKey and ns.db and type(ns.db.routes) == "table" then
+		local rec = ns.db.routes[routeKey]
+		if type(rec) == "table" and type(rec.duration) == "number" and rec.duration >= MIN_VALID_DURATION then
+			return rec
+		end
+	end
+	return LookupSeedRoute(routeKey)
 end
 
 local function ComputeLegWeights(legs, indices)
@@ -694,12 +756,12 @@ function ns.RecordFlightCompletion(flight, actualDuration, landedZone, landedSub
 	-- Multi-hop full completion: record exact route duration
 	SaveRouteDuration(route.routeKey, actualDuration)
 
-	-- Check observed vs unobserved legs
+	-- Check player-observed vs unobserved legs
 	local observedSum = 0
 	local missingIndices = {}
 	for i = 1, #legs do
 		local rec = ns.GetLegRecord(legs[i].from, legs[i].to)
-		if rec and not rec.estimated then
+		if rec and not rec.estimated and not rec.seeded then
 			observedSum = observedSum + rec.duration
 		else
 			missingIndices[#missingIndices + 1] = i
@@ -758,6 +820,106 @@ function ns.GetLearnedStats()
 		end
 	end
 	return legCount, routeCount
+end
+
+function ns.GetSeededRouteCount()
+	local count = 0
+	if type(ns.DefaultRoutes) ~= "table" then
+		return 0
+	end
+	for _, value in pairs(ns.DefaultRoutes) do
+		if IsValidSeedDuration(value) then
+			count = count + 1
+		elseif type(value) == "table" then
+			for _, subVal in pairs(value) do
+				if IsValidSeedDuration(subVal) then
+					count = count + 1
+				end
+			end
+		end
+	end
+	return count
+end
+
+local function EscapeLuaString(str)
+	local escaped = tostring(str or "")
+	escaped = escaped:gsub("\\", "\\\\")
+	escaped = escaped:gsub("\"", "\\\"")
+	escaped = escaped:gsub("[\r\n]", " ")
+	return escaped
+end
+
+local function FormatExportDuration(duration)
+	local rounded = RoundTenths(duration)
+	local whole = math.floor(rounded + 0.5)
+	if math.abs(rounded - whole) < 0.05 then
+		return tostring(whole)
+	end
+	return string.format("%.1f", rounded)
+end
+
+function ns.FormatExportRoutes()
+	local legEntries = {}
+	if ns.db and type(ns.db.legs) == "table" then
+		for fromNode, destinations in pairs(ns.db.legs) do
+			if type(destinations) == "table" then
+				for toNode, rec in pairs(destinations) do
+					if type(rec) == "table" and not rec.estimated and IsValidSeedDuration(rec.duration) then
+						legEntries[#legEntries + 1] = {
+							key = fromNode .. DEFAULT_ROUTE_SEP .. toNode,
+							duration = rec.duration,
+						}
+					end
+				end
+			end
+		end
+	end
+
+	local routeEntries = {}
+	if ns.db and type(ns.db.routes) == "table" then
+		for routeKey, rec in pairs(ns.db.routes) do
+			if type(rec) == "table" and IsValidSeedDuration(rec.duration) then
+				routeEntries[#routeEntries + 1] = {
+					key = routeKey:gsub("|", DEFAULT_ROUTE_SEP),
+					duration = rec.duration,
+				}
+			end
+		end
+	end
+
+	table.sort(legEntries, function(a, b)
+		return a.key < b.key
+	end)
+	table.sort(routeEntries, function(a, b)
+		return a.key < b.key
+	end)
+
+	if #legEntries == 0 and #routeEntries == 0 then
+		return "-- No learned flight routes recorded yet.\n-- Complete a flight path and run /gbft export again.", 0, 0
+	end
+
+	local lines = {
+		"-- Paste inside ns.DefaultRoutes = { ... } in DefaultRoutes.lua",
+		string.format("-- Direct legs: %d | Multi-hop routes: %d", #legEntries, #routeEntries),
+	}
+
+	if #legEntries > 0 then
+		lines[#lines + 1] = "\t-- Direct legs"
+		for i = 1, #legEntries do
+			local e = legEntries[i]
+			lines[#lines + 1] = string.format("\t[\"%s\"] = %s,", EscapeLuaString(e.key), FormatExportDuration(e.duration))
+		end
+	end
+
+	if #routeEntries > 0 then
+		lines[#lines + 1] = "\t-- Multi-hop routes"
+		for i = 1, #routeEntries do
+			local e = routeEntries[i]
+			lines[#lines + 1] = string.format("\t[\"%s\"] = %s,", EscapeLuaString(e.key), FormatExportDuration(e.duration))
+		end
+	end
+
+	return table.concat(lines, "\n"), #legEntries, #routeEntries
 end
 
 function ns.ClearLearnedRoutes()

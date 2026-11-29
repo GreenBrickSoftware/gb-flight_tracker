@@ -6,6 +6,7 @@
 ## SavedVariables: GBFlightTrackerDB
 
 Core.lua
+DefaultRoutes.lua
 RouteDB.lua
 Tracker.lua
 UI.lua

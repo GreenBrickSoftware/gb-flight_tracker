@@ -104,7 +104,8 @@ function ns.RefreshOptions()
 	end
 	if controls.statsText and ns.GetLearnedStats then
 		local legs, routes = ns.GetLearnedStats()
-		controls.statsText:SetText(string.format("Learned Timings: %d legs, %d multi-hop routes", legs, routes))
+		local seeded = ns.GetSeededRouteCount and ns.GetSeededRouteCount() or 0
+		controls.statsText:SetText(string.format("Learned Timings: %d legs, %d multi-hop routes (%d built-in)", legs, routes, seeded))
 	end
 
 	isRefreshing = false
@@ -191,7 +192,7 @@ local function BuildOptionsPanel()
 	controls.scaleSlider = scaleSlider
 
 	local toggleLockButton = CreateFrame("Button", "GBFlightTrackerToggleLockButton", panel, "UIPanelButtonTemplate")
-	toggleLockButton:SetSize(145, 24)
+	toggleLockButton:SetSize(155, 24)
 	toggleLockButton:SetPoint("TOPLEFT", scaleSlider, "BOTTOMLEFT", -2, -26)
 	toggleLockButton:SetText("Unlock / Preview")
 	toggleLockButton:SetScript("OnClick", function()
@@ -202,7 +203,7 @@ local function BuildOptionsPanel()
 	controls.toggleLockButton = toggleLockButton
 
 	local resetButton = CreateFrame("Button", "GBFlightTrackerResetButton", panel, "UIPanelButtonTemplate")
-	resetButton:SetSize(145, 24)
+	resetButton:SetSize(155, 24)
 	resetButton:SetPoint("LEFT", toggleLockButton, "RIGHT", 12, 0)
 	resetButton:SetText("Reset Position")
 	resetButton:SetScript("OnClick", function()
@@ -215,9 +216,20 @@ local function BuildOptionsPanel()
 		ns.Print("Flight tracker position and scale reset to default.")
 	end)
 
+	local exportButton = CreateFrame("Button", "GBFlightTrackerExportButton", panel, "UIPanelButtonTemplate")
+	exportButton:SetSize(155, 24)
+	exportButton:SetPoint("TOPLEFT", toggleLockButton, "BOTTOMLEFT", 0, -10)
+	exportButton:SetText("Export Learned Routes")
+	exportButton:SetScript("OnClick", function()
+		if ns.ShowExportPopup then
+			ns.ShowExportPopup()
+		end
+	end)
+	controls.exportButton = exportButton
+
 	local clearButton = CreateFrame("Button", "GBFlightTrackerClearButton", panel, "UIPanelButtonTemplate")
 	clearButton:SetSize(155, 24)
-	clearButton:SetPoint("LEFT", resetButton, "RIGHT", 12, 0)
+	clearButton:SetPoint("LEFT", exportButton, "RIGHT", 12, 0)
 	clearButton:SetText("Clear Learned Routes")
 	clearButton:SetScript("OnClick", function()
 		if ns.ClearLearnedRoutes then
@@ -227,7 +239,7 @@ local function BuildOptionsPanel()
 	end)
 
 	local positionText = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-	positionText:SetPoint("TOPLEFT", toggleLockButton, "BOTTOMLEFT", 2, -16)
+	positionText:SetPoint("TOPLEFT", exportButton, "BOTTOMLEFT", 2, -16)
 	controls.positionText = positionText
 
 	local statsText = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
@@ -236,7 +248,7 @@ local function BuildOptionsPanel()
 
 	local slashHint = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
 	slashHint:SetPoint("TOPLEFT", statsText, "BOTTOMLEFT", 0, -14)
-	slashHint:SetText("Slash commands: /gbft, /flighttracker (unlock, lock, toggle, reset, scale, stop, clear, help)")
+	slashHint:SetText("Slash commands: /gbft, /flighttracker (unlock, lock, toggle, reset, scale, stop, export, clear, help)")
 
 	panel:SetScript("OnShow", function()
 		ns.RefreshOptions()

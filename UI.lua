@@ -19,6 +19,7 @@ local VALID_POINTS = {
 }
 
 local trackerFrame = nil
+local exportFrame = nil
 local markerPool = {}
 local previewEarlyLanding = false
 
@@ -663,6 +664,167 @@ function ns.GetFramePositionSummary()
 	end
 	local pos = SanitizePosition(ns.db.position)
 	return string.format("%s (%d, %d)", pos.point, pos.x, pos.y)
+end
+
+local function CreateExportFrame()
+	local template = BackdropTemplateMixin and "BackdropTemplate" or nil
+	local modal = CreateFrame("Frame", "GBFlightTrackerExportFrame", UIParent, template)
+	modal:SetSize(560, 360)
+	modal:SetPoint("CENTER", UIParent, "CENTER", 0, 20)
+	modal:SetFrameStrata("DIALOG")
+	modal:SetClampedToScreen(true)
+	modal:SetMovable(true)
+	modal:EnableMouse(true)
+	modal:RegisterForDrag("LeftButton")
+	if modal.SetDontSavePosition then
+		modal:SetDontSavePosition(true)
+	end
+
+	if modal.SetBackdrop then
+		modal:SetBackdrop({
+			bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+			edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+			tile = true,
+			tileSize = 16,
+			edgeSize = 14,
+			insets = { left = 4, right = 4, top = 4, bottom = 4 },
+		})
+		modal:SetBackdropColor(0.06, 0.08, 0.10, 0.96)
+		modal:SetBackdropBorderColor(0.20, 0.76, 0.42, 0.95)
+	else
+		local bg = modal:CreateTexture(nil, "BACKGROUND")
+		bg:SetAllPoints()
+		SetSolidColor(bg, 0.06, 0.08, 0.10, 0.96)
+		modal.fallbackBg = bg
+	end
+
+	modal:SetScript("OnDragStart", function(self)
+		self:StartMoving()
+	end)
+	modal:SetScript("OnDragStop", function(self)
+		self:StopMovingOrSizing()
+		if self.SetUserPlaced then
+			self:SetUserPlaced(false)
+		end
+	end)
+
+	local title = modal:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+	title:SetPoint("TOPLEFT", modal, "TOPLEFT", 16, -14)
+	title:SetText(ns.TITLE .. " - Export Learned Routes")
+
+	local subtitle = modal:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -4)
+	subtitle:SetText("Press Ctrl+C to copy, then paste inside ns.DefaultRoutes in DefaultRoutes.lua.")
+
+	local scrollContainer = CreateFrame("Frame", nil, modal)
+	scrollContainer:SetPoint("TOPLEFT", modal, "TOPLEFT", 14, -54)
+	scrollContainer:SetPoint("BOTTOMRIGHT", modal, "BOTTOMRIGHT", -14, 46)
+
+	local boxBg = scrollContainer:CreateTexture(nil, "BACKGROUND")
+	boxBg:SetAllPoints()
+	SetSolidColor(boxBg, 0.03, 0.04, 0.05, 0.95)
+
+	local scrollFrame = CreateFrame("ScrollFrame", "GBFlightTrackerExportScroll", scrollContainer, "UIPanelScrollFrameTemplate")
+	scrollFrame:SetPoint("TOPLEFT", scrollContainer, "TOPLEFT", 8, -8)
+	scrollFrame:SetPoint("BOTTOMRIGHT", scrollContainer, "BOTTOMRIGHT", -28, 8)
+	modal.scrollFrame = scrollFrame
+
+	local editBox = CreateFrame("EditBox", "GBFlightTrackerExportEditBox", scrollFrame)
+	editBox:SetMultiLine(true)
+	editBox:SetAutoFocus(false)
+	editBox:SetWidth(490)
+	if editBox.SetFontObject then
+		editBox:SetFontObject("ChatFontNormal")
+	end
+	if editBox.SetMaxLetters then
+		editBox:SetMaxLetters(0)
+	end
+	editBox:SetScript("OnEscapePressed", function(self)
+		self:ClearFocus()
+		modal:Hide()
+	end)
+	editBox:SetScript("OnTextChanged", function(self, userInput)
+		if userInput and self._exportText then
+			self:SetText(self._exportText)
+			self:HighlightText()
+		end
+	end)
+	scrollFrame:SetScrollChild(editBox)
+	modal.editBox = editBox
+
+	scrollContainer:EnableMouse(true)
+	scrollContainer:SetScript("OnMouseDown", function()
+		editBox:SetFocus()
+		editBox:HighlightText()
+	end)
+
+	local summaryText = modal:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	summaryText:SetPoint("BOTTOMLEFT", modal, "BOTTOMLEFT", 16, 17)
+	summaryText:SetJustifyH("LEFT")
+	modal.summaryText = summaryText
+
+	local closeButton = CreateFrame("Button", "GBFlightTrackerExportCloseButton", modal, "UIPanelButtonTemplate")
+	closeButton:SetSize(96, 24)
+	closeButton:SetPoint("BOTTOMRIGHT", modal, "BOTTOMRIGHT", -14, 12)
+	closeButton:SetText("Close")
+	closeButton:SetScript("OnClick", function()
+		modal:Hide()
+	end)
+	modal.closeButton = closeButton
+
+	local selectAllButton = CreateFrame("Button", "GBFlightTrackerExportSelectAllButton", modal, "UIPanelButtonTemplate")
+	selectAllButton:SetSize(110, 24)
+	selectAllButton:SetPoint("RIGHT", closeButton, "LEFT", -8, 0)
+	selectAllButton:SetText("Select All")
+	selectAllButton:SetScript("OnClick", function()
+		editBox:SetFocus()
+		editBox:HighlightText()
+	end)
+	modal.selectAllButton = selectAllButton
+
+	if type(UISpecialFrames) == "table" then
+		local alreadyAdded = false
+		for i = 1, #UISpecialFrames do
+			if UISpecialFrames[i] == "GBFlightTrackerExportFrame" then
+				alreadyAdded = true
+				break
+			end
+		end
+		if not alreadyAdded then
+			UISpecialFrames[#UISpecialFrames + 1] = "GBFlightTrackerExportFrame"
+		end
+	end
+
+	modal:Hide()
+	return modal
+end
+
+function ns.ShowExportPopup()
+	if not exportFrame then
+		exportFrame = CreateExportFrame()
+		ns.exportFrame = exportFrame
+	end
+
+	local exportText, legCount, routeCount = "", 0, 0
+	if ns.FormatExportRoutes then
+		exportText, legCount, routeCount = ns.FormatExportRoutes()
+	end
+
+	exportFrame.editBox._exportText = exportText
+	exportFrame.editBox:SetText(exportText)
+	if exportFrame.editBox.SetCursorPosition then
+		exportFrame.editBox:SetCursorPosition(0)
+	end
+	if exportFrame.scrollFrame and exportFrame.scrollFrame.SetVerticalScroll then
+		exportFrame.scrollFrame:SetVerticalScroll(0)
+	end
+	if exportFrame.summaryText then
+		exportFrame.summaryText:SetText(string.format("%d direct legs, %d multi-hop routes", legCount or 0, routeCount or 0))
+	end
+
+	exportFrame:Show()
+	exportFrame.editBox:SetFocus()
+	exportFrame.editBox:HighlightText()
 end
 
 function ns.InitUI()
