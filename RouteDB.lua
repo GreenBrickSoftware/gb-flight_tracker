@@ -355,6 +355,156 @@ function ns.BuildRouteFromStops(stops)
 end
 
 local DEFAULT_ROUTE_SEP = " -> "
+local SPELL_RIDE_LIKE_THE_WIND = 117983
+local ACHIEVEMENT_KHAZ_ALGAR_FLIGHT_MASTER = 40430
+
+local function HasPlayerAuraByName(targetName)
+	if type(targetName) ~= "string" or targetName == "" then
+		return false
+	end
+
+	if C_UnitAuras then
+		if type(C_UnitAuras.GetAuraDataBySpellName) == "function" then
+			local ok, aura = pcall(C_UnitAuras.GetAuraDataBySpellName, "player", targetName, "HELPFUL")
+			if ok and aura then
+				return true
+			end
+		end
+		if type(C_UnitAuras.GetBuffDataByIndex) == "function" then
+			for i = 1, 40 do
+				local ok, aura = pcall(C_UnitAuras.GetBuffDataByIndex, "player", i)
+				if not ok or type(aura) ~= "table" then
+					break
+				end
+				if aura.name == targetName then
+					return true
+				end
+			end
+		end
+	end
+
+	if type(UnitBuff) == "function" then
+		for i = 1, 40 do
+			local ok, name = pcall(UnitBuff, "player", i)
+			if not ok or not name then
+				break
+			end
+			if name == targetName then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function HasPlayerSpell(spellID)
+	if type(spellID) ~= "number" or spellID <= 0 then
+		return false
+	end
+	if type(IsPlayerSpell) == "function" then
+		local ok, known = pcall(IsPlayerSpell, spellID)
+		if ok and known then
+			return true
+		end
+	end
+	if type(IsSpellKnown) == "function" then
+		local ok, known = pcall(IsSpellKnown, spellID)
+		if ok and known then
+			return true
+		end
+	end
+	return false
+end
+
+local function FindSpellIDByName(spellName)
+	if type(spellName) ~= "string" or spellName == "" then
+		return nil
+	end
+	if C_Spell and type(C_Spell.GetSpellInfo) == "function" then
+		local ok, info = pcall(C_Spell.GetSpellInfo, spellName)
+		if ok and type(info) == "table" and type(info.spellID) == "number" then
+			return info.spellID
+		end
+	end
+	if type(GetSpellInfo) == "function" then
+		local ok, _, _, _, _, _, _, spellID = pcall(GetSpellInfo, spellName)
+		if ok and type(spellID) == "number" then
+			return spellID
+		end
+	end
+	return nil
+end
+
+local function HasPlayerSpellByName(spellName)
+	local spellID = FindSpellIDByName(spellName)
+	if spellID then
+		return HasPlayerSpell(spellID)
+	end
+	return false
+end
+
+local function HasCompletedAchievement(achievementID)
+	if type(achievementID) ~= "number" or type(GetAchievementInfo) ~= "function" then
+		return false
+	end
+	local ok, _, _, _, completed = pcall(GetAchievementInfo, achievementID)
+	return ok and completed and true or false
+end
+
+function ns.GetFlightSpeedMultiplier()
+	if ns.db and type(ns.db.flightSpeedMode) == "number" then
+		local minSpd = ns.SPEED_MIN or 0.5
+		local maxSpd = ns.SPEED_MAX or 3.0
+		local clamped = ns.Clamp(ns.db.flightSpeedMode, minSpd, maxSpd)
+		clamped = math.floor(clamped * 100 + 0.5) / 100
+		return clamped, "Manual"
+	end
+
+	-- Auto-detect known taxi speed perks across Retail, MoP Classic, and Classic Forever
+	if HasPlayerSpell(SPELL_RIDE_LIKE_THE_WIND) or HasPlayerAuraByName("Ride Like the Wind") or HasPlayerSpellByName("Ride Like the Wind") then
+		return 1.25, "Ride Like the Wind"
+	end
+
+	if HasPlayerAuraByName("Khaz Algar Flight Master") or HasCompletedAchievement(ACHIEVEMENT_KHAZ_ALGAR_FLIGHT_MASTER) or HasPlayerSpellByName("Khaz Algar Flight Master") then
+		return 1.25, "Khaz Algar Flight Master"
+	end
+
+	if HasPlayerAuraByName("Frequent Flier") or HasPlayerSpellByName("Frequent Flier") then
+		return 1.20, "Frequent Flier"
+	end
+
+	return 1.00, "Base"
+end
+
+function ns.SetFlightSpeedMode(mode)
+	if not ns.db then
+		return 1.0
+	end
+	if mode == nil or mode == "auto" then
+		ns.db.flightSpeedMode = "auto"
+	else
+		local num = tonumber(mode)
+		if not num then
+			return ns.GetFlightSpeedMultiplier()
+		end
+		local minSpd = ns.SPEED_MIN or 0.5
+		local maxSpd = ns.SPEED_MAX or 3.0
+		local clamped = ns.Clamp(num, minSpd, maxSpd)
+		clamped = math.floor(clamped * 100 + 0.5) / 100
+		ns.db.flightSpeedMode = clamped
+	end
+
+	if ns.RefreshActiveFlightSpeed then
+		ns.RefreshActiveFlightSpeed()
+	end
+	if ns.RefreshOptions then
+		ns.RefreshOptions()
+	end
+
+	local mult = ns.GetFlightSpeedMultiplier()
+	return mult
+end
 
 local function IsValidSeedDuration(val)
 	return type(val) == "number" and val >= MIN_VALID_DURATION and val <= MAX_VALID_DURATION
@@ -467,13 +617,15 @@ local function ComputeLegWeights(legs, indices)
 	return weights
 end
 
-function ns.ResolveFlightPlan(route)
+function ns.ResolveFlightPlan(route, speedMultiplier)
+	local mult = (type(speedMultiplier) == "number" and speedMultiplier > 0) and speedMultiplier or ns.GetFlightSpeedMultiplier()
 	if type(route) ~= "table" or type(route.legs) ~= "table" or #route.legs == 0 then
 		return {
 			known = false,
 			totalDuration = nil,
 			legDurations = {},
 			stopMarkers = {},
+			speedMultiplier = mult,
 		}
 	end
 
@@ -515,7 +667,7 @@ function ns.ResolveFlightPlan(route)
 	local totalDuration = nil
 
 	if observedCount == numLegs then
-		-- All legs have observed or seeded durations
+		-- All legs have observed or seeded base durations
 		known = true
 		local useRouteTotal = routeRec and observedSum > 0 and (not routeRec.seeded or playerObservedCount < numLegs)
 		if useRouteTotal then
@@ -528,7 +680,7 @@ function ns.ResolveFlightPlan(route)
 			totalDuration = RoundTenths(observedSum)
 		end
 	elseif routeRec then
-		-- Full route duration is known; distribute remaining time to non-observed legs
+		-- Full route base duration is known; distribute remaining time to non-observed legs
 		known = true
 		totalDuration = routeRec.duration
 		if observedCount > 0 and observedSum < (routeRec.duration - MIN_VALID_DURATION) then
@@ -548,13 +700,25 @@ function ns.ResolveFlightPlan(route)
 			end
 		end
 	elseif anyRecordCount == numLegs then
-		-- Every leg has at least an estimated duration
+		-- Every leg has at least an estimated base duration
 		known = true
 		totalDuration = RoundTenths(anyRecordSum)
 	else
 		-- First-time unknown route (keep any known leading leg durations for Next Stop ETA)
 		known = false
 		totalDuration = nil
+	end
+
+	-- Apply active flight speed multiplier: effectiveSeconds = baseSeconds / mult
+	if mult ~= 1.0 then
+		if type(totalDuration) == "number" then
+			totalDuration = RoundTenths(totalDuration / mult)
+		end
+		for i = 1, numLegs do
+			if type(legDurations[i]) == "number" then
+				legDurations[i] = RoundTenths(legDurations[i] / mult)
+			end
+		end
 	end
 
 	-- Compute intermediate stop markers (stops[2] .. stops[#stops - 1])
@@ -609,7 +773,18 @@ function ns.ResolveFlightPlan(route)
 		totalDuration = totalDuration,
 		legDurations = legDurations,
 		stopMarkers = stopMarkers,
+		speedMultiplier = mult,
 	}
+end
+
+local function FormatSpeedSuffix(parts, mult)
+	if type(mult) == "number" and math.abs(mult - 1.0) >= 0.005 then
+		parts[#parts + 1] = string.format("%.2fx", mult)
+	end
+	if #parts == 0 then
+		return ""
+	end
+	return " (" .. table.concat(parts, ", ") .. ")"
 end
 
 function ns.GetRouteTooltipInfo(slot, taxiSnapshot)
@@ -618,26 +793,27 @@ function ns.GetRouteTooltipInfo(slot, taxiSnapshot)
 		return nil
 	end
 
-	local plan = ns.ResolveFlightPlan(route)
+	local mult = ns.GetFlightSpeedMultiplier()
+	local plan = ns.ResolveFlightPlan(route, mult)
 	local numHops = route.numHops or #route.legs
 	local numStops = math.max(0, numHops - 1)
 
-	if plan.known and type(plan.totalDuration) == "number" and plan.totalDuration >= MIN_VALID_DURATION then
+	if plan.known and type(plan.totalDuration) == "number" and plan.totalDuration > 0 then
 		local formatted = ns.FormatDurationWords and ns.FormatDurationWords(plan.totalDuration) or ns.FormatTime(plan.totalDuration)
 		if not formatted then
 			return nil
 		end
-		local text
+		local suffixParts = {}
 		if numStops == 1 then
-			text = string.format("Est. Flight Time: %s (1 stop)", formatted)
+			suffixParts[#suffixParts + 1] = "1 stop"
 		elseif numStops > 1 then
-			text = string.format("Est. Flight Time: %s (%d stops)", formatted, numStops)
-		else
-			text = string.format("Est. Flight Time: %s", formatted)
+			suffixParts[#suffixParts + 1] = string.format("%d stops", numStops)
 		end
+		local text = "Est. Flight Time: " .. formatted .. FormatSpeedSuffix(suffixParts, mult)
 		return {
 			status = "known",
 			duration = plan.totalDuration,
+			speedMultiplier = mult,
 			numStops = numStops,
 			unknownLegs = 0,
 			text = text,
@@ -648,31 +824,34 @@ function ns.GetRouteTooltipInfo(slot, taxiSnapshot)
 	local knownLegs = 0
 	for i = 1, numHops do
 		local d = plan.legDurations and plan.legDurations[i]
-		if type(d) == "number" and d >= MIN_VALID_DURATION then
+		if type(d) == "number" and d > 0 then
 			knownSum = knownSum + d
 			knownLegs = knownLegs + 1
 		end
 	end
 
 	local unknownLegs = numHops - knownLegs
-	if knownLegs > 0 and knownSum >= MIN_VALID_DURATION and unknownLegs > 0 then
+	if knownLegs > 0 and knownSum > 0 and unknownLegs > 0 then
 		local formatted = ns.FormatDurationWords and ns.FormatDurationWords(knownSum) or ns.FormatTime(knownSum)
 		if not formatted then
 			return nil
 		end
 		local legWord = unknownLegs == 1 and "unknown leg" or "unknown legs"
+		local suffixParts = { string.format("%d %s", unknownLegs, legWord) }
 		return {
 			status = "partial",
 			duration = knownSum,
+			speedMultiplier = mult,
 			numStops = numStops,
 			unknownLegs = unknownLegs,
-			text = string.format("Known Flight Time: %s+ (%d %s)", formatted, unknownLegs, legWord),
+			text = "Known Flight Time: " .. formatted .. "+" .. FormatSpeedSuffix(suffixParts, mult),
 		}
 	end
 
 	return {
 		status = "unknown",
 		duration = nil,
+		speedMultiplier = mult,
 		numStops = numStops,
 		unknownLegs = numHops,
 		text = nil,
@@ -777,11 +956,18 @@ local function MatchStopByZone(stops, zoneName, subZoneName)
 	return nil
 end
 
-function ns.RecordFlightCompletion(flight, actualDuration, landedZone, landedSubZone)
+function ns.RecordFlightCompletion(flight, observedDuration, landedZone, landedSubZone)
 	if not ns.db or type(flight) ~= "table" or type(flight.route) ~= "table" then
 		return false
 	end
-	if type(actualDuration) ~= "number" or actualDuration < MIN_VALID_DURATION or actualDuration > MAX_VALID_DURATION then
+	if type(observedDuration) ~= "number" or observedDuration < MIN_VALID_DURATION or observedDuration > MAX_VALID_DURATION then
+		return false
+	end
+
+	-- Normalize observed duration back to canonical 1.0x unbuffed base seconds
+	local mult = (type(flight.speedMultiplier) == "number" and flight.speedMultiplier > 0) and flight.speedMultiplier or ns.GetFlightSpeedMultiplier()
+	local actualDuration = RoundTenths(observedDuration * mult)
+	if actualDuration < MIN_VALID_DURATION or actualDuration > MAX_VALID_DURATION then
 		return false
 	end
 
@@ -972,6 +1158,7 @@ function ns.FormatExportRoutes()
 
 	local lines = {
 		"-- Paste inside ns.DefaultRoutes = { ... } in DefaultRoutes.lua",
+		"-- Base unbuffed (1.0x) durations in seconds",
 		string.format("-- Direct legs: %d | Multi-hop routes: %d", #legEntries, #routeEntries),
 	}
 

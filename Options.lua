@@ -3,6 +3,23 @@ local _, ns = ...
 local controls = {}
 local isRefreshing = false
 
+local SPEED_OPTIONS = {
+	{ key = "auto", name = "GBFlightTrackerSpeedAutoButton", label = "Auto (Detect)" },
+	{ key = 1.0, name = "GBFlightTrackerSpeed100Button", label = "1.00x (Base)" },
+	{ key = 1.2, name = "GBFlightTrackerSpeed120Button", label = "1.20x (Frequent Flier)" },
+	{ key = 1.25, name = "GBFlightTrackerSpeed125Button", label = "1.25x (Ride Like the Wind)" },
+}
+
+local function IsSpeedOptionSelected(optionKey, currentMode)
+	if optionKey == "auto" then
+		return currentMode == nil or currentMode == "auto"
+	end
+	if type(currentMode) == "number" and type(optionKey) == "number" then
+		return math.abs(currentMode - optionKey) < 0.005
+	end
+	return false
+end
+
 local function SetCheckboxText(checkbox, text)
 	local label = checkbox.Text or (checkbox:GetName() and _G[checkbox:GetName() .. "Text"])
 	if label then
@@ -94,6 +111,25 @@ function ns.RefreshOptions()
 		if controls.scaleSlider.label then
 			controls.scaleSlider.label:SetText(string.format("Frame Scale: %d%%", ns.Round(scale * 100)))
 		end
+	end
+	if controls.speedButtons then
+		local mode = ns.db.flightSpeedMode
+		for i = 1, #controls.speedButtons do
+			local btn = controls.speedButtons[i]
+			local opt = SPEED_OPTIONS[i]
+			if IsSpeedOptionSelected(opt.key, mode) then
+				btn:Disable()
+				btn:SetText("[" .. opt.label .. "]")
+			else
+				btn:Enable()
+				btn:SetText(opt.label)
+			end
+		end
+	end
+	if controls.speedStatusText and ns.GetFlightSpeedMultiplier then
+		local mult, source = ns.GetFlightSpeedMultiplier()
+		local modeLabel = (ns.db.flightSpeedMode == nil or ns.db.flightSpeedMode == "auto") and "Auto" or "Manual"
+		controls.speedStatusText:SetText(string.format("Active Flight Speed: %.2fx (%s: %s)", mult, modeLabel, source or "Base"))
 	end
 	if controls.toggleLockButton then
 		controls.toggleLockButton:SetText(ns.db.locked and "Unlock / Preview" or "Lock Frame")
@@ -188,12 +224,43 @@ local function BuildOptionsPanel()
 	controls.stopButtonCheck = stopButtonCheck
 
 	local scaleSlider = CreateScaleSlider(panel)
-	scaleSlider:SetPoint("TOPLEFT", stopButtonCheck, "BOTTOMLEFT", 4, -30)
+	scaleSlider:SetPoint("TOPLEFT", stopButtonCheck, "BOTTOMLEFT", 4, -28)
 	controls.scaleSlider = scaleSlider
+
+	local speedHeader = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+	speedHeader:SetPoint("TOPLEFT", scaleSlider, "BOTTOMLEFT", -2, -22)
+	speedHeader:SetText("Flight Speed Perk / Multiplier")
+
+	controls.speedButtons = {}
+	for i = 1, #SPEED_OPTIONS do
+		local opt = SPEED_OPTIONS[i]
+		local btn = CreateFrame("Button", opt.name, panel, "UIPanelButtonTemplate")
+		btn:SetSize(185, 22)
+		if i == 1 then
+			btn:SetPoint("TOPLEFT", speedHeader, "BOTTOMLEFT", 0, -6)
+		elseif i == 2 then
+			btn:SetPoint("LEFT", controls.speedButtons[1], "RIGHT", 10, 0)
+		elseif i == 3 then
+			btn:SetPoint("TOPLEFT", controls.speedButtons[1], "BOTTOMLEFT", 0, -6)
+		else
+			btn:SetPoint("LEFT", controls.speedButtons[3], "RIGHT", 10, 0)
+		end
+		btn:SetText(opt.label)
+		btn:SetScript("OnClick", function()
+			if ns.SetFlightSpeedMode then
+				ns.SetFlightSpeedMode(opt.key)
+			end
+		end)
+		controls.speedButtons[i] = btn
+	end
+
+	local speedStatusText = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+	speedStatusText:SetPoint("TOPLEFT", controls.speedButtons[3], "BOTTOMLEFT", 2, -6)
+	controls.speedStatusText = speedStatusText
 
 	local toggleLockButton = CreateFrame("Button", "GBFlightTrackerToggleLockButton", panel, "UIPanelButtonTemplate")
 	toggleLockButton:SetSize(155, 24)
-	toggleLockButton:SetPoint("TOPLEFT", scaleSlider, "BOTTOMLEFT", -2, -26)
+	toggleLockButton:SetPoint("TOPLEFT", speedStatusText, "BOTTOMLEFT", -2, -14)
 	toggleLockButton:SetText("Unlock / Preview")
 	toggleLockButton:SetScript("OnClick", function()
 		if ns.SetLocked then
@@ -248,7 +315,7 @@ local function BuildOptionsPanel()
 
 	local slashHint = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
 	slashHint:SetPoint("TOPLEFT", statsText, "BOTTOMLEFT", 0, -14)
-	slashHint:SetText("Slash commands: /gbft, /flighttracker (unlock, lock, toggle, reset, scale, stop, export, clear, help)")
+	slashHint:SetText("Slash commands: /gbft, /flighttracker (unlock, lock, toggle, reset, scale, speed, stop, export, clear, help)")
 
 	panel:SetScript("OnShow", function()
 		ns.RefreshOptions()

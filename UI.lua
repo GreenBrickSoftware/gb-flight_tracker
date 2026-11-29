@@ -112,10 +112,15 @@ end
 
 local function GetPreviewSnapshot()
 	local early = previewEarlyLanding and true or false
-	local elapsed = 52
-	local fullDuration = 190
-	local totalDuration = early and 78 or fullDuration
+	local mult = ns.GetFlightSpeedMultiplier and ns.GetFlightSpeedMultiplier() or 1.0
+	local fullDuration = 190 / mult
+	local stop1Arrival = 78 / mult
+	local stop2Arrival = 136 / mult
+	local elapsed = 52 / mult
+	local totalDuration = early and stop1Arrival or fullDuration
 	local totalRemaining = math.max(0, totalDuration - elapsed)
+	local stop1Rem = math.max(0, stop1Arrival - elapsed)
+	local stop2Rem = math.max(0, stop2Arrival - elapsed)
 
 	return {
 		inFlight = false,
@@ -133,11 +138,12 @@ local function GetPreviewSnapshot()
 		effectiveDestShort = early and "Sentinel Hill" or "Booty Bay",
 		nextStopName = "Sentinel Hill, Westfall",
 		nextStopShort = "Sentinel Hill",
-		nextStopRemaining = 26,
+		nextStopRemaining = stop1Rem,
 		nextStopIsFinal = early,
 		earlyLandingRequested = early,
 		earlyLandingStopIndex = early and 2 or nil,
 		earlyLandingStopShort = early and "Sentinel Hill" or nil,
+		speedMultiplier = mult,
 		canRequestEarlyLanding = true,
 		stopMarkers = {
 			{
@@ -146,9 +152,9 @@ local function GetPreviewSnapshot()
 				name = "Sentinel Hill, Westfall",
 				shortName = "Sentinel Hill",
 				fraction = 78 / 190,
-				arrivalTime = 78,
-				legDuration = 78,
-				remaining = 26,
+				arrivalTime = stop1Arrival,
+				legDuration = stop1Arrival,
+				remaining = stop1Rem,
 				state = early and "earlyTarget" or "next",
 			},
 			{
@@ -157,9 +163,9 @@ local function GetPreviewSnapshot()
 				name = "Darkshire, Duskwood",
 				shortName = "Darkshire",
 				fraction = 136 / 190,
-				arrivalTime = 136,
-				legDuration = 58,
-				remaining = 84,
+				arrivalTime = stop2Arrival,
+				legDuration = 58 / mult,
+				remaining = stop2Rem,
 				state = early and "skipped" or "upcoming",
 			},
 		},
@@ -482,15 +488,19 @@ function ns.UpdateTrackerDisplay()
 		trackerFrame.routeText:SetText(data.originShort .. " -> " .. data.destShort)
 	end
 
-	-- Leg / Preview badge
+	-- Leg / Preview badge (with subtle active speed tag when ~= 1.00x)
+	local speedTag = ""
+	if type(data.speedMultiplier) == "number" and math.abs(data.speedMultiplier - 1.0) >= 0.005 then
+		speedTag = string.format(" (%.2fx)", data.speedMultiplier)
+	end
 	if data.preview then
-		trackerFrame.legText:SetText("PREVIEW")
+		trackerFrame.legText:SetText("PREVIEW" .. speedTag)
 		trackerFrame.legText:SetTextColor(0.35, 0.95, 0.55)
 	elseif data.numHops and data.numHops > 1 then
-		trackerFrame.legText:SetText(string.format("Leg %d/%d", data.currentLeg or 1, data.numHops))
+		trackerFrame.legText:SetText(string.format("Leg %d/%d%s", data.currentLeg or 1, data.numHops, speedTag))
 		trackerFrame.legText:SetTextColor(0.75, 0.90, 0.80)
 	else
-		trackerFrame.legText:SetText("Direct")
+		trackerFrame.legText:SetText("Direct" .. speedTag)
 		trackerFrame.legText:SetTextColor(0.75, 0.85, 0.90)
 	end
 

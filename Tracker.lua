@@ -95,6 +95,7 @@ local function SaveReloadSnapshot(now)
 		savedEpoch = GetEpoch(),
 		earlyLandingRequested = activeFlight.earlyLandingRequested and true or false,
 		earlyLandingStopIndex = activeFlight.earlyLandingStopIndex,
+		speedMultiplier = activeFlight.speedMultiplier,
 	}
 end
 
@@ -126,6 +127,7 @@ local function TryRestoreReloadSnapshot(now)
 		startTime = now - (elapsedAtSave + gap),
 		earlyLandingRequested = snap.earlyLandingRequested and true or false,
 		earlyLandingStopIndex = snap.earlyLandingStopIndex,
+		speedMultiplier = (type(snap.speedMultiplier) == "number" and snap.speedMultiplier > 0) and snap.speedMultiplier or nil,
 		restoredFromReload = true,
 	}
 end
@@ -292,6 +294,7 @@ function ns.GetFlightProgress(now)
 		earlyLandingRequested = earlyRequested,
 		earlyLandingStopIndex = earlyStopIndex,
 		earlyLandingStopShort = earlyStopShort,
+		speedMultiplier = activeFlight.speedMultiplier or 1.0,
 		canRequestEarlyLanding = type(TaxiRequestEarlyLanding) == "function",
 	}
 end
@@ -372,12 +375,14 @@ local function StartFlight(now, restored)
 	local startTime = now
 	local earlyRequested = false
 	local earlyStopIndex = nil
+	local speedMultiplier = nil
 
 	if restored then
 		route = restored.route
 		startTime = restored.startTime or now
 		earlyRequested = restored.earlyLandingRequested and true or false
 		earlyStopIndex = restored.earlyLandingStopIndex
+		speedMultiplier = restored.speedMultiplier
 	elseif pendingFlight and (now - pendingFlight.clickedAt) <= PENDING_TIMEOUT then
 		route = pendingFlight.route
 		startTime = now
@@ -385,11 +390,17 @@ local function StartFlight(now, restored)
 
 	pendingFlight = nil
 
-	local plan = route and ns.ResolveFlightPlan and ns.ResolveFlightPlan(route) or {
+	if not speedMultiplier and ns.GetFlightSpeedMultiplier then
+		speedMultiplier = ns.GetFlightSpeedMultiplier()
+	end
+	speedMultiplier = speedMultiplier or 1.0
+
+	local plan = route and ns.ResolveFlightPlan and ns.ResolveFlightPlan(route, speedMultiplier) or {
 		known = false,
 		totalDuration = nil,
 		legDurations = {},
 		stopMarkers = {},
+		speedMultiplier = speedMultiplier,
 	}
 
 	activeFlight = {
@@ -398,6 +409,7 @@ local function StartFlight(now, restored)
 		startTime = startTime,
 		earlyLandingRequested = earlyRequested,
 		earlyLandingStopIndex = earlyStopIndex,
+		speedMultiplier = speedMultiplier,
 		fallbackOrigin = SafeZoneName(GetSubZoneText) or SafeZoneName(GetZoneText) or "Origin",
 	}
 
@@ -435,6 +447,20 @@ local function EndFlight(now)
 
 	if ns.UpdateVisibility then
 		ns.UpdateVisibility()
+	end
+	if ns.UpdateTrackerDisplay then
+		ns.UpdateTrackerDisplay()
+	end
+end
+
+function ns.RefreshActiveFlightSpeed()
+	if activeFlight and ns.GetFlightSpeedMultiplier then
+		local mult = ns.GetFlightSpeedMultiplier()
+		activeFlight.speedMultiplier = mult
+		if activeFlight.route and ns.ResolveFlightPlan then
+			activeFlight.plan = ns.ResolveFlightPlan(activeFlight.route, mult)
+		end
+		SaveReloadSnapshot(GetNow())
 	end
 	if ns.UpdateTrackerDisplay then
 		ns.UpdateTrackerDisplay()

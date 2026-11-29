@@ -7,10 +7,14 @@ ns.SCALE_MIN = 0.7
 ns.SCALE_MAX = 1.5
 ns.SCALE_STEP = 0.05
 
+ns.SPEED_MIN = 0.5
+ns.SPEED_MAX = 3.0
+
 ns.DEFAULTS = {
 	enabled = true,
 	locked = true,
 	scale = 1.0,
+	flightSpeedMode = "auto",
 	showStopMarkers = true,
 	showRequestStop = true,
 	position = {
@@ -114,6 +118,7 @@ local function PrintSlashHelp()
 	print("  /gbft toggle - Toggle frame lock state")
 	print("  /gbft reset - Reset frame position and scale to defaults")
 	print("  /gbft scale <0.7-1.5> - Set frame scale (e.g. /gbft scale 1.1)")
+	print("  /gbft speed <auto|1.0|1.2|1.25> - Set flight speed perk multiplier")
 	print("  /gbft stop - Request early landing at the next flight stop")
 	print("  /gbft export - Open copyable export popup for learned flight routes")
 	print("  /gbft clear - Clear learned flight route timings")
@@ -161,6 +166,47 @@ local function HandleSlashCommand(input)
 		if ns.SetScale then
 			local applied = ns.SetScale(value)
 			ns.Print(string.format("Frame scale set to %.0f%%.", applied * 100))
+		end
+	elseif command == "speed" then
+		local speedArg = (arg or ""):match("^%s*(.-)%s*$"):lower()
+		if speedArg == "" then
+			local mult, source = 1.0, "Base"
+			if ns.GetFlightSpeedMultiplier then
+				mult, source = ns.GetFlightSpeedMultiplier()
+			end
+			local modeLabel = (ns.db and ns.db.flightSpeedMode == "auto") and "Auto" or "Manual"
+			ns.Print(string.format("Flight speed: %s -> Active %.2fx (%s). Usage: /gbft speed <auto|1.0|1.2|1.25>", modeLabel, mult, source or "Base"))
+			return
+		end
+		if speedArg == "auto" then
+			if ns.SetFlightSpeedMode then
+				ns.SetFlightSpeedMode("auto")
+			end
+			local mult, source = 1.0, "Base"
+			if ns.GetFlightSpeedMultiplier then
+				mult, source = ns.GetFlightSpeedMultiplier()
+			end
+			ns.Print(string.format("Flight speed set to Auto (Active: %.2fx, %s).", mult, source or "Base"))
+			return
+		end
+		local parsed = nil
+		if speedArg:sub(-1) == "%" then
+			local pct = tonumber(speedArg:sub(1, -2))
+			if pct then
+				parsed = pct / 100
+			end
+		elseif speedArg:sub(-1) == "x" then
+			parsed = tonumber(speedArg:sub(1, -2))
+		else
+			parsed = tonumber(speedArg)
+		end
+		if not parsed then
+			ns.Print("Invalid flight speed. Usage: /gbft speed <auto|1.0|1.2|1.25>")
+			return
+		end
+		if ns.SetFlightSpeedMode then
+			local applied = ns.SetFlightSpeedMode(parsed)
+			ns.Print(string.format("Flight speed override set to %.2fx.", applied))
 		end
 	elseif command == "stop" then
 		if ns.RequestEarlyLanding then
