@@ -1,0 +1,772 @@
+local _, ns = ...
+
+local MIN_VALID_DURATION = 2
+local MAX_VALID_DURATION = 3600
+local MAX_AVG_WEIGHT = 4
+
+local function SafeCall(fn, ...)
+	if type(fn) ~= "function" then
+		return false
+	end
+	return pcall(fn, ...)
+end
+
+local function RoundTenths(num)
+	return math.floor(num * 10 + 0.5) / 10
+end
+
+local function NormalizeNodeName(name)
+	if type(name) ~= "string" then
+		return nil
+	end
+	local trimmed = name:match("^%s*(.-)%s*$")
+	if not trimmed or trimmed == "" then
+		return nil
+	end
+	return trimmed:gsub("%s+", " ")
+end
+
+function ns.ShortNodeName(name)
+	local normalized = NormalizeNodeName(name)
+	if not normalized then
+		return "Unknown"
+	end
+	local short = normalized:match("^([^,]+)")
+	if short and short ~= "" then
+		return short:match("^%s*(.-)%s*$")
+	end
+	return normalized
+end
+
+function ns.BuildRouteKey(stops)
+	if type(stops) ~= "table" or #stops < 2 then
+		return nil
+	end
+	local parts = {}
+	for i = 1, #stops do
+		local name = type(stops[i]) == "table" and stops[i].name or stops[i]
+		name = NormalizeNodeName(name)
+		if not name then
+			return nil
+		end
+		parts[i] = name
+	end
+	return table.concat(parts, "|")
+end
+
+local function ComputeDistance(nodeA, nodeB)
+	if type(nodeA) ~= "table" or type(nodeB) ~= "table" then
+		return 0
+	end
+	if type(nodeA.x) ~= "number" or type(nodeA.y) ~= "number" then
+		return 0
+	end
+	if type(nodeB.x) ~= "number" or type(nodeB.y) ~= "number" then
+		return 0
+	end
+	local dx = nodeB.x - nodeA.x
+	local dy = nodeB.y - nodeA.y
+	return math.sqrt(dx * dx + dy * dy)
+end
+
+local function FindNearestNode(nodesBySlot, targetX, targetY)
+	if type(nodesBySlot) ~= "table" or type(targetX) ~= "number" or type(targetY) ~= "number" then
+		return nil
+	end
+	local bestNode = nil
+	local bestDistSq = nil
+	for _, node in pairs(nodesBySlot) do
+		if type(node.x) == "number" and type(node.y) == "number" then
+			local dx = node.x - targetX
+			local dy = node.y - targetY
+			local distSq = dx * dx + dy * dy
+			if not bestDistSq or distSq < bestDistSq then
+				bestDistSq = distSq
+				bestNode = node
+			end
+		end
+	end
+	if bestNode and bestDistSq and bestDistSq <= 0.01 then
+		return bestNode
+	end
+	return nil
+end
+
+function ns.CaptureTaxiMapNodes()
+	local snapshot = {
+		nodesBySlot = {},
+		currentSlot = nil,
+		numNodes = 0,
+	}
+
+	local okNum, numNodes = SafeCall(NumTaxiNodes)
+	if okNum and type(numNodes) == "number" and numNodes > 0 then
+		snapshot.numNodes = numNodes
+		for slot = 1, numNodes do
+			local okName, rawName = SafeCall(TaxiNodeName, slot)
+			local name = okName and NormalizeNodeName(rawName) or nil
+			local okType, nodeType = SafeCall(TaxiNodeGetType, slot)
+			local okPos, x, y = SafeCall(TaxiNodePosition, slot)
+
+			if name then
+				local node = {
+					slot = slot,
+					name = name,
+					shortName = ns.ShortNodeName(name),
+					nodeType = okType and nodeType or nil,
+					x = (okPos and type(x) == "number") and x or nil,
+					y = (okPos and type(y) == "number") and y or nil,
+				}
+				snapshot.nodesBySlot[slot] = node
+				if node.nodeType == "CURRENT" then
+					snapshot.currentSlot = slot
+				end
+			end
+		end
+		return snapshot
+	end
+
+	-- Optional Retail fallback if C_TaxiMap is present and NumTaxiNodes returned 0
+	if C_TaxiMap and type(C_TaxiMap.GetAllTaxiNodes) == "function" and type(GetTaxiMapID) == "function" then
+		local okMap, mapID = SafeCall(GetTaxiMapID)
+		if okMap and mapID then
+			local okList, taxiNodes = SafeCall(C_TaxiMap.GetAllTaxiNodes, mapID)
+			if okList and type(taxiNodes) == "table" then
+				for _, info in ipairs(taxiNodes) do
+					local slot = info.slotIndex
+					local name = NormalizeNodeName(info.name)
+					if slot and name then
+						local x, y
+						if info.position and type(info.position.GetXY) == "function" then
+							local okXY, px, py = SafeCall(info.position.GetXY, info.position)
+							if okXY then
+								x, y = px, py
+							end
+						end
+						local nodeType = nil
+						if info.state == 0 or info.state == "CURRENT" then
+							nodeType = "CURRENT"
+							snapshot.currentSlot = slot
+						elseif info.state == 1 or info.state == "REACHABLE" then
+							nodeType = "REACHABLE"
+						end
+						snapshot.nodesBySlot[slot] = {
+							slot = slot,
+							name = name,
+							shortName = ns.ShortNodeName(name),
+							nodeType = nodeType,
+							x = x,
+							y = y,
+						}
+						snapshot.numNodes = snapshot.numNodes + 1
+					end
+				end
+			end
+		end
+	end
+
+	return snapshot
+end
+
+local function CloneNode(node)
+	if type(node) ~= "table" then
+		return nil
+	end
+	return {
+		slot = node.slot,
+		name = node.name,
+		shortName = node.shortName or ns.ShortNodeName(node.name),
+		x = node.x,
+		y = node.y,
+	}
+end
+
+local function ResolveHopNode(destSlot, hopIndex, isStart, nodesBySlot)
+	-- Preferred: TaxiGetNodeSlot(slot, hopIndex, isStart)
+	if type(TaxiGetNodeSlot) == "function" then
+		local okSlot, hopSlot = SafeCall(TaxiGetNodeSlot, destSlot, hopIndex, isStart)
+		if okSlot and type(hopSlot) == "number" and hopSlot > 0 then
+			if nodesBySlot[hopSlot] then
+				return CloneNode(nodesBySlot[hopSlot])
+			end
+			local okName, rawName = SafeCall(TaxiNodeName, hopSlot)
+			local name = okName and NormalizeNodeName(rawName) or nil
+			if name then
+				local okPos, x, y = SafeCall(TaxiNodePosition, hopSlot)
+				return {
+					slot = hopSlot,
+					name = name,
+					shortName = ns.ShortNodeName(name),
+					x = (okPos and type(x) == "number") and x or nil,
+					y = (okPos and type(y) == "number") and y or nil,
+				}
+			end
+		end
+	end
+
+	-- Fallback: match TaxiGetSrcX/Y or TaxiGetDestX/Y against taxi map coordinates
+	local xFn = isStart and TaxiGetSrcX or TaxiGetDestX
+	local yFn = isStart and TaxiGetSrcY or TaxiGetDestY
+	if type(xFn) == "function" and type(yFn) == "function" then
+		local okX, px = SafeCall(xFn, destSlot, hopIndex)
+		local okY, py = SafeCall(yFn, destSlot, hopIndex)
+		if okX and okY and type(px) == "number" and type(py) == "number" then
+			local matched = FindNearestNode(nodesBySlot, px, py)
+			if matched then
+				return CloneNode(matched)
+			end
+		end
+	end
+
+	return nil
+end
+
+function ns.BuildRouteForSlot(destSlot, taxiSnapshot)
+	if type(destSlot) ~= "number" or destSlot <= 0 then
+		return nil
+	end
+
+	local snapshot = taxiSnapshot
+	if not snapshot or not snapshot.nodesBySlot or snapshot.numNodes == 0 then
+		snapshot = ns.CaptureTaxiMapNodes()
+	end
+	local nodesBySlot = snapshot.nodesBySlot or {}
+
+	local destNode = nodesBySlot[destSlot] and CloneNode(nodesBySlot[destSlot]) or nil
+	if not destNode then
+		local okName, rawName = SafeCall(TaxiNodeName, destSlot)
+		local name = okName and NormalizeNodeName(rawName) or nil
+		if not name then
+			return nil
+		end
+		local okPos, x, y = SafeCall(TaxiNodePosition, destSlot)
+		destNode = {
+			slot = destSlot,
+			name = name,
+			shortName = ns.ShortNodeName(name),
+			x = (okPos and type(x) == "number") and x or nil,
+			y = (okPos and type(y) == "number") and y or nil,
+		}
+	end
+
+	-- Ignore clicks on CURRENT or NONE slots
+	local okType, destType = SafeCall(TaxiNodeGetType, destSlot)
+	if okType and (destType == "CURRENT" or destType == "NONE" or destType == "DISTANT") then
+		return nil
+	end
+
+	local originNode = nil
+	if snapshot.currentSlot and nodesBySlot[snapshot.currentSlot] then
+		originNode = CloneNode(nodesBySlot[snapshot.currentSlot])
+	end
+	if not originNode then
+		originNode = ResolveHopNode(destSlot, 1, true, nodesBySlot)
+	end
+	if not originNode then
+		local fallbackOrigin = (type(GetSubZoneText) == "function" and NormalizeNodeName(GetSubZoneText()))
+			or (type(GetZoneText) == "function" and NormalizeNodeName(GetZoneText()))
+			or "Origin"
+		originNode = {
+			name = fallbackOrigin,
+			shortName = ns.ShortNodeName(fallbackOrigin),
+		}
+	end
+
+	if originNode.name == destNode.name then
+		return nil
+	end
+
+	local numHops = 1
+	local okRoutes, rawRoutes = SafeCall(GetNumRoutes, destSlot)
+	if okRoutes and type(rawRoutes) == "number" and rawRoutes >= 1 then
+		numHops = math.floor(rawRoutes)
+	end
+
+	local stops = { originNode }
+	if numHops > 1 then
+		for hop = 1, numHops do
+			local hopEnd = ResolveHopNode(destSlot, hop, false, nodesBySlot)
+			if hopEnd and hopEnd.name ~= stops[#stops].name then
+				stops[#stops + 1] = hopEnd
+			end
+		end
+	end
+
+	if stops[#stops].name ~= destNode.name then
+		stops[#stops + 1] = destNode
+	end
+
+	if #stops < 2 then
+		return nil
+	end
+
+	return ns.BuildRouteFromStops(stops)
+end
+
+function ns.BuildRouteFromStops(stops)
+	if type(stops) ~= "table" or #stops < 2 then
+		return nil
+	end
+
+	local cleanStops = {}
+	for i = 1, #stops do
+		local s = stops[i]
+		local name = type(s) == "table" and NormalizeNodeName(s.name) or NormalizeNodeName(s)
+		if name then
+			if #cleanStops == 0 or cleanStops[#cleanStops].name ~= name then
+				cleanStops[#cleanStops + 1] = {
+					name = name,
+					shortName = ns.ShortNodeName(name),
+					x = type(s) == "table" and s.x or nil,
+					y = type(s) == "table" and s.y or nil,
+				}
+			end
+		end
+	end
+
+	if #cleanStops < 2 then
+		return nil
+	end
+
+	local legs = {}
+	for i = 1, #cleanStops - 1 do
+		local a = cleanStops[i]
+		local b = cleanStops[i + 1]
+		legs[i] = {
+			index = i,
+			from = a.name,
+			to = b.name,
+			fromShort = a.shortName,
+			toShort = b.shortName,
+			dist = ComputeDistance(a, b),
+		}
+	end
+
+	return {
+		stops = cleanStops,
+		legs = legs,
+		routeKey = ns.BuildRouteKey(cleanStops),
+		origin = cleanStops[1].name,
+		originShort = cleanStops[1].shortName,
+		dest = cleanStops[#cleanStops].name,
+		destShort = cleanStops[#cleanStops].shortName,
+		numHops = #legs,
+	}
+end
+
+function ns.GetLegRecord(fromNode, toNode)
+	if not ns.db or type(ns.db.legs) ~= "table" then
+		return nil
+	end
+	local fromMap = ns.db.legs[fromNode]
+	if type(fromMap) ~= "table" then
+		return nil
+	end
+	local rec = fromMap[toNode]
+	if type(rec) == "table" and type(rec.duration) == "number" and rec.duration >= MIN_VALID_DURATION then
+		return rec
+	end
+	return nil
+end
+
+function ns.GetRouteRecord(routeKey)
+	if not routeKey or not ns.db or type(ns.db.routes) ~= "table" then
+		return nil
+	end
+	local rec = ns.db.routes[routeKey]
+	if type(rec) == "table" and type(rec.duration) == "number" and rec.duration >= MIN_VALID_DURATION then
+		return rec
+	end
+	return nil
+end
+
+local function ComputeLegWeights(legs, indices)
+	local weights = {}
+	local totalDist = 0
+	local hasAllDist = true
+	for _, idx in ipairs(indices) do
+		local d = legs[idx] and legs[idx].dist or 0
+		if d <= 0 then
+			hasAllDist = false
+		end
+		totalDist = totalDist + d
+	end
+
+	if hasAllDist and totalDist > 0 then
+		for _, idx in ipairs(indices) do
+			weights[idx] = legs[idx].dist / totalDist
+		end
+	else
+		local equal = 1 / #indices
+		for _, idx in ipairs(indices) do
+			weights[idx] = equal
+		end
+	end
+	return weights
+end
+
+function ns.ResolveFlightPlan(route)
+	if type(route) ~= "table" or type(route.legs) ~= "table" or #route.legs == 0 then
+		return {
+			known = false,
+			totalDuration = nil,
+			legDurations = {},
+			stopMarkers = {},
+		}
+	end
+
+	local legs = route.legs
+	local stops = route.stops
+	local numLegs = #legs
+	local legDurations = {}
+	local observedSum = 0
+	local observedCount = 0
+	local anyRecordCount = 0
+	local anyRecordSum = 0
+	local missingObservedIndices = {}
+
+	for i = 1, numLegs do
+		local rec = ns.GetLegRecord(legs[i].from, legs[i].to)
+		if rec then
+			anyRecordCount = anyRecordCount + 1
+			anyRecordSum = anyRecordSum + rec.duration
+			if not rec.estimated then
+				observedCount = observedCount + 1
+				observedSum = observedSum + rec.duration
+				legDurations[i] = rec.duration
+			else
+				missingObservedIndices[#missingObservedIndices + 1] = i
+				legDurations[i] = rec.duration
+			end
+		else
+			missingObservedIndices[#missingObservedIndices + 1] = i
+			legDurations[i] = nil
+		end
+	end
+
+	local routeRec = ns.GetRouteRecord(route.routeKey)
+	local known = false
+	local totalDuration = nil
+
+	if observedCount == numLegs then
+		-- All legs have observed durations
+		known = true
+		if routeRec and observedSum > 0 then
+			local scale = routeRec.duration / observedSum
+			totalDuration = routeRec.duration
+			for i = 1, numLegs do
+				legDurations[i] = RoundTenths(legDurations[i] * scale)
+			end
+		else
+			totalDuration = RoundTenths(observedSum)
+		end
+	elseif routeRec then
+		-- Full route duration is known; distribute remaining time to non-observed legs
+		known = true
+		totalDuration = routeRec.duration
+		if observedCount > 0 and observedSum < (routeRec.duration - MIN_VALID_DURATION) then
+			local remaining = routeRec.duration - observedSum
+			local weights = ComputeLegWeights(legs, missingObservedIndices)
+			for _, idx in ipairs(missingObservedIndices) do
+				legDurations[idx] = RoundTenths(remaining * weights[idx])
+			end
+		else
+			local allIndices = {}
+			for i = 1, numLegs do
+				allIndices[i] = i
+			end
+			local weights = ComputeLegWeights(legs, allIndices)
+			for i = 1, numLegs do
+				legDurations[i] = RoundTenths(routeRec.duration * weights[i])
+			end
+		end
+	elseif anyRecordCount == numLegs then
+		-- Every leg has at least an estimated duration
+		known = true
+		totalDuration = RoundTenths(anyRecordSum)
+	else
+		-- First-time unknown route (keep any known leading leg durations for Next Stop ETA)
+		known = false
+		totalDuration = nil
+	end
+
+	-- Compute intermediate stop markers (stops[2] .. stops[#stops - 1])
+	local stopMarkers = {}
+	if numLegs > 1 then
+		if known and totalDuration and totalDuration > 0 then
+			local cumulative = 0
+			for i = 1, numLegs - 1 do
+				cumulative = cumulative + (legDurations[i] or 0)
+				local frac = ns.Clamp(cumulative / totalDuration, 0.04, 0.96)
+				stopMarkers[i] = {
+					stopIndex = i + 1,
+					legIndex = i,
+					name = stops[i + 1].name,
+					shortName = stops[i + 1].shortName,
+					fraction = frac,
+					arrivalTime = RoundTenths(cumulative),
+					legDuration = legDurations[i],
+				}
+			end
+		else
+			local allIndices = {}
+			for i = 1, numLegs do
+				allIndices[i] = i
+			end
+			local weights = ComputeLegWeights(legs, allIndices)
+			local cumWeight = 0
+			local cumKnownTime = 0
+			local allLeadingKnown = true
+			for i = 1, numLegs - 1 do
+				cumWeight = cumWeight + weights[i]
+				if allLeadingKnown and legDurations[i] then
+					cumKnownTime = cumKnownTime + legDurations[i]
+				else
+					allLeadingKnown = false
+				end
+				stopMarkers[i] = {
+					stopIndex = i + 1,
+					legIndex = i,
+					name = stops[i + 1].name,
+					shortName = stops[i + 1].shortName,
+					fraction = ns.Clamp(cumWeight, 0.04, 0.96),
+					arrivalTime = allLeadingKnown and RoundTenths(cumKnownTime) or nil,
+					legDuration = legDurations[i],
+				}
+			end
+		end
+	end
+
+	return {
+		known = known,
+		totalDuration = totalDuration,
+		legDurations = legDurations,
+		stopMarkers = stopMarkers,
+	}
+end
+
+local function SaveLegDuration(fromNode, toNode, duration, isEstimated)
+	if not ns.db or not fromNode or not toNode then
+		return
+	end
+	if type(duration) ~= "number" or duration < MIN_VALID_DURATION or duration > MAX_VALID_DURATION then
+		return
+	end
+
+	if type(ns.db.legs) ~= "table" then
+		ns.db.legs = {}
+	end
+	if type(ns.db.legs[fromNode]) ~= "table" then
+		ns.db.legs[fromNode] = {}
+	end
+
+	local existing = ns.db.legs[fromNode][toNode]
+	if isEstimated then
+		-- Never overwrite a directly observed leg duration with an estimate
+		if existing and not existing.estimated then
+			return
+		end
+		ns.db.legs[fromNode][toNode] = {
+			duration = RoundTenths(duration),
+			samples = 1,
+			estimated = true,
+		}
+		return
+	end
+
+	if existing and not existing.estimated and type(existing.duration) == "number" then
+		local samples = tonumber(existing.samples) or 1
+		local weight = math.min(samples, MAX_AVG_WEIGHT)
+		local smoothed = (existing.duration * weight + duration) / (weight + 1)
+		ns.db.legs[fromNode][toNode] = {
+			duration = RoundTenths(smoothed),
+			samples = samples + 1,
+			estimated = false,
+		}
+	else
+		ns.db.legs[fromNode][toNode] = {
+			duration = RoundTenths(duration),
+			samples = 1,
+			estimated = false,
+		}
+	end
+end
+
+local function SaveRouteDuration(routeKey, duration)
+	if not ns.db or not routeKey then
+		return
+	end
+	if type(duration) ~= "number" or duration < MIN_VALID_DURATION or duration > MAX_VALID_DURATION then
+		return
+	end
+
+	if type(ns.db.routes) ~= "table" then
+		ns.db.routes = {}
+	end
+
+	local existing = ns.db.routes[routeKey]
+	if existing and type(existing.duration) == "number" then
+		local samples = tonumber(existing.samples) or 1
+		local weight = math.min(samples, MAX_AVG_WEIGHT)
+		local smoothed = (existing.duration * weight + duration) / (weight + 1)
+		ns.db.routes[routeKey] = {
+			duration = RoundTenths(smoothed),
+			samples = samples + 1,
+		}
+	else
+		ns.db.routes[routeKey] = {
+			duration = RoundTenths(duration),
+			samples = 1,
+		}
+	end
+end
+
+local function MatchStopByZone(stops, zoneName, subZoneName)
+	local z = NormalizeNodeName(zoneName)
+	local sz = NormalizeNodeName(subZoneName)
+	if not z and not sz then
+		return nil
+	end
+	local zLower = z and z:lower() or nil
+	local szLower = sz and sz:lower() or nil
+
+	for i = 2, #stops do
+		local stopFull = stops[i].name:lower()
+		local stopShort = stops[i].shortName:lower()
+		if szLower and (stopShort == szLower or stopFull:find(szLower, 1, true)) then
+			return i
+		end
+		if zLower and stopShort == zLower then
+			return i
+		end
+	end
+	return nil
+end
+
+function ns.RecordFlightCompletion(flight, actualDuration, landedZone, landedSubZone)
+	if not ns.db or type(flight) ~= "table" or type(flight.route) ~= "table" then
+		return false
+	end
+	if type(actualDuration) ~= "number" or actualDuration < MIN_VALID_DURATION or actualDuration > MAX_VALID_DURATION then
+		return false
+	end
+
+	local route = flight.route
+	local stops = route.stops
+	local legs = route.legs
+	if type(stops) ~= "table" or type(legs) ~= "table" or #legs == 0 then
+		return false
+	end
+
+	-- Handle early landing cleanly without corrupting full-route durations
+	if flight.earlyLandingRequested and #legs > 1 then
+		local landedStopIndex = MatchStopByZone(stops, landedZone, landedSubZone)
+		if not landedStopIndex and type(flight.earlyLandingStopIndex) == "number" then
+			landedStopIndex = flight.earlyLandingStopIndex
+		end
+		if not landedStopIndex or landedStopIndex < 2 or landedStopIndex > #stops then
+			return false
+		end
+
+		if landedStopIndex == 2 then
+			SaveLegDuration(stops[1].name, stops[2].name, actualDuration, false)
+			return true
+		elseif landedStopIndex < #stops then
+			local subStops = {}
+			for i = 1, landedStopIndex do
+				subStops[i] = stops[i]
+			end
+			local subKey = ns.BuildRouteKey(subStops)
+			if subKey then
+				SaveRouteDuration(subKey, actualDuration)
+				return true
+			end
+		end
+		return false
+	end
+
+	-- Direct 1-hop flight: record exact leg duration
+	if #legs == 1 then
+		SaveLegDuration(legs[1].from, legs[1].to, actualDuration, false)
+		return true
+	end
+
+	-- Multi-hop full completion: record exact route duration
+	SaveRouteDuration(route.routeKey, actualDuration)
+
+	-- Check observed vs unobserved legs
+	local observedSum = 0
+	local missingIndices = {}
+	for i = 1, #legs do
+		local rec = ns.GetLegRecord(legs[i].from, legs[i].to)
+		if rec and not rec.estimated then
+			observedSum = observedSum + rec.duration
+		else
+			missingIndices[#missingIndices + 1] = i
+		end
+	end
+
+	if #missingIndices == 1 then
+		-- Deduce exact missing leg duration by subtraction
+		local deduced = actualDuration - observedSum
+		if deduced >= MIN_VALID_DURATION then
+			local idx = missingIndices[1]
+			SaveLegDuration(legs[idx].from, legs[idx].to, deduced, false)
+		end
+	elseif #missingIndices > 1 then
+		-- Store distance-proportioned estimates for unobserved legs
+		local remaining = actualDuration - observedSum
+		if remaining >= (MIN_VALID_DURATION * #missingIndices) then
+			local weights = ComputeLegWeights(legs, missingIndices)
+			for _, idx in ipairs(missingIndices) do
+				SaveLegDuration(legs[idx].from, legs[idx].to, remaining * weights[idx], true)
+			end
+		else
+			local allIndices = {}
+			for i = 1, #legs do
+				allIndices[i] = i
+			end
+			local weights = ComputeLegWeights(legs, allIndices)
+			for _, idx in ipairs(missingIndices) do
+				SaveLegDuration(legs[idx].from, legs[idx].to, actualDuration * weights[idx], true)
+			end
+		end
+	end
+
+	return true
+end
+
+function ns.GetLearnedStats()
+	local legCount = 0
+	local routeCount = 0
+	if ns.db and type(ns.db.legs) == "table" then
+		for _, destinations in pairs(ns.db.legs) do
+			if type(destinations) == "table" then
+				for _, rec in pairs(destinations) do
+					if type(rec) == "table" and type(rec.duration) == "number" then
+						legCount = legCount + 1
+					end
+				end
+			end
+		end
+	end
+	if ns.db and type(ns.db.routes) == "table" then
+		for _, rec in pairs(ns.db.routes) do
+			if type(rec) == "table" and type(rec.duration) == "number" then
+				routeCount = routeCount + 1
+			end
+		end
+	end
+	return legCount, routeCount
+end
+
+function ns.ClearLearnedRoutes()
+	if not ns.db then
+		return
+	end
+	ns.db.legs = {}
+	ns.db.routes = {}
+	if ns.RefreshOptions then
+		ns.RefreshOptions()
+	end
+end

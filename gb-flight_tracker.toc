@@ -1,0 +1,12 @@
+## Interface: 120100, 120105, 120107, 16001, 11508, 11509
+## Title: GB Flight Tracker
+## Notes: Tracks flight path progress, stop markers, remaining time, and early landing while in flight.
+## Author: GreenBrickSoftware
+## Version: 0.1.0
+## SavedVariables: GBFlightTrackerDB
+
+Core.lua
+RouteDB.lua
+Tracker.lua
+UI.lua
+Options.lua

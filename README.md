@@ -1,2 +1,82 @@
-# gb-flight_tracker
-A wow addon that only shows flight time while in flight.
+# GB Flight Tracker (`gb-flight_tracker`)
+
+> [!NOTE]
+> **AI Assistance Disclosure:** Portions of this project—including boilerplate generation, debugging, and documentation—were developed with the assistance of AI tools. All code has been reviewed, tested, and validated by a human maintainer.
+
+A lightweight, library-free World of Warcraft addon that tracks flight path progress, per-stop markers, time to next stop, total remaining flight time, and early landing while in flight. Supports **Retail**, **Classic Forever (`_forever_`)**, and **Classic Era (`_classic_era_`)**.
+
+## Features
+
+- **In-flight only visibility**: Automatically appears only when riding a flight path (`UnitOnTaxi("player")`) and hides immediately upon landing (with an optional unlocked preview mode for positioning).
+- **Next stop & total remaining timers**: Displays both remaining time to the next stop and total remaining flight time, updating smoothly in real time.
+- **Multi-hop stop markers**: Places interactive markers along the progress bar for each intermediate stop with status coloring (passed, next, upcoming, early-landing target, skipped) and hover tooltips showing stop names and ETAs.
+- **Automatic route learning**: Persists observed flight leg and multi-hop route durations account-wide in `GBFlightTrackerDB`. First-time routes show elapsed time and `"Learning..."`, then automatically refine on subsequent flights (including single missing-leg deduction and early-landing protection).
+- **"Request Stop" button**: Prominent in-flight button calling `TaxiRequestEarlyLanding()` to land at the next flight master, cleanly transitioning to `"Stopping at next..."` once active (and staying synchronized if early landing is triggered via Blizzard UI or macro).
+- **Native Blizzard Settings panel & slash commands**: Pure Lua with zero external libraries (no Ace3 or LibStub); supports both the modern `Settings` API and legacy `InterfaceOptions` fallback under **Options → AddOns → GB Flight Tracker**.
+
+## Installation
+
+Copy (or symlink) this repository into your WoW `Interface/AddOns` directory as `gb-flight_tracker` (the folder name must match `gb-flight_tracker.toc`):
+
+- **Retail**: `<WoW>/_retail_/Interface/AddOns/gb-flight_tracker`
+- **Classic Forever**: `<WoW>/_forever_/Interface/AddOns/gb-flight_tracker`
+- **Classic Era**: `<WoW>/_classic_era_/Interface/AddOns/gb-flight_tracker`
+
+Example symlink on Windows (PowerShell):
+
+```powershell
+New-Item -ItemType SymbolicLink -Path "C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns\gb-flight_tracker" -Target "<path-to-repo>"
+```
+
+## Usage
+
+### Blizzard Settings Panel
+Open **Game Menu (Esc) → Options → AddOns → GB Flight Tracker** (or run `/gbft` / `/flighttracker`):
+
+- **Enable GB Flight Tracker while in flight**: Toggle automatic display while on a flight path.
+- **Lock tracker frame** / **Unlock / Preview**: Toggle between in-flight-only mode and the draggable multi-hop preview frame.
+- **Show stop markers on multi-hop progress bar**: Show or hide intermediate stop markers along the timeline.
+- **Show "Request Stop" button on tracker frame**: Show or hide the early-landing button (frame resizes cleanly when hidden).
+- **Frame Scale**: Adjust tracker scale from `70%` to `150%`.
+- **Reset Position**: Restore the default position (`TOP (0, -140)`) and `100%` scale.
+- **Clear Learned Routes**: Wipe all stored flight durations from `GBFlightTrackerDB`.
+
+While unlocked:
+- **Left-drag** the tracker frame to move it anywhere on screen.
+- **Hover** over the preview stop markers to inspect stop tooltips.
+- **Click "Request Stop"** in preview mode to preview the active `"Stopping at next..."` state without invoking WoW's taxi API.
+- **Right-click** the tracker frame to lock and hide it.
+
+### Slash Commands
+
+| Command | Action |
+| --- | --- |
+| `/gbft` or `/flighttracker` | Open the Blizzard Settings panel |
+| `/gbft unlock` or `/gbft preview` | Unlock and show the draggable preview frame |
+| `/gbft lock` | Lock the frame (shows only while in flight) |
+| `/gbft toggle` | Toggle frame lock state |
+| `/gbft reset` | Reset frame position and scale to defaults |
+| `/gbft scale <0.7-1.5>` | Set tracker frame scale (e.g. `/gbft scale 1.15`) |
+| `/gbft stop` | Request early landing at the next flight stop |
+| `/gbft clear` | Clear learned flight route timings |
+| `/gbft help` | Print available commands |
+
+## Verification Checklist
+
+Test in **Retail** and **Classic Forever / Classic Era**:
+
+1. **Addon Load**: Log in and confirm **GB Flight Tracker** is enabled in the AddOns list with no Lua errors (`/console scriptErrors 1`) and remains **hidden** while on the ground.
+2. **Unlock, Scale & Drag**: Run `/gbft unlock`, confirm the multi-hop preview frame appears with stop markers and tooltips, drag it to a new position, adjust scale in Settings, then right-click (or run `/gbft lock`) and verify it hides immediately.
+3. **First-Time Flight Learning**: Take an unrecorded flight path and confirm the tracker appears on takeoff, displays `"Learning..."` with elapsed time and stop markers on multi-hop routes, and hides on landing while saving the duration to `GBFlightTrackerDB`.
+4. **Repeat Flight & Stop Markers**: Take the same flight path again and verify both **Next Stop** remaining time and **Total** remaining time count down accurately, with intermediate stop markers updating from upcoming → next → passed.
+5. **Request Stop (Early Landing)**: On a multi-hop flight, click **Request Stop** and confirm the button updates to `"Stopping at next..."` (disabled), the target stop highlights amber, total remaining adjusts to that stop, and the player lands at the next flight master without corrupting the full-route timing.
+6. **Reload Recovery & Settings**: Run `/reload` mid-flight to verify the tracker restores seamlessly; on the ground, open **Esc → Options → AddOns → GB Flight Tracker** and verify all toggles, scale slider, Reset Position, and Clear Learned Routes stay in sync.
+
+## Project Structure
+
+- `gb-flight_tracker.toc` — Addon metadata, multi-version `Interface` list (Retail, Classic Forever, and Classic Era), and `SavedVariables` declaration (`GBFlightTrackerDB`).
+- `Core.lua` — Shared addon namespace (`ns`), `SavedVariables` defaults/initialization, time formatting, and slash command registration (`/gbft`, `/flighttracker`).
+- `RouteDB.lua` — Taxi map route/hop extraction (`TaxiGetNodeSlot` with `TaxiGetSrcX/Y` & `TaxiGetDestX/Y` fallback), stop marker math, and flight duration learning/persistence.
+- `Tracker.lua` — In-flight lifecycle detection (`UnitOnTaxi`, taxi events, `TakeTaxiNode` / `TaxiRequestEarlyLanding` hooks), live ETA calculation, and `/reload` recovery.
+- `UI.lua` — Draggable in-flight HUD frame, progress bar with dynamic stop markers and hover tooltips, "Request Stop" button, and preview mode.
+- `Options.lua` — Native Blizzard Settings panel (modern `Settings` API with legacy `InterfaceOptions` fallback).
