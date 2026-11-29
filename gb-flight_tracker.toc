@@ -3,6 +3,7 @@
 ## Notes: Tracks flight path progress, stop markers, remaining time, and early landing while in flight.
 ## Author: GreenBrickSoftware
 ## Version: 0.1.0
+## X-License: MIT
 ## IconTexture: Interface\AddOns\gb-flight_tracker\Media\icon.tga
 ## SavedVariables: GBFlightTrackerDB
 

@@ -88,3 +88,7 @@ Test in **Retail** and **Classic Forever / Classic Era**:
 - `Tracker.lua` — In-flight lifecycle detection (`UnitOnTaxi`, taxi events, `TakeTaxiNode` / `TaxiRequestEarlyLanding` hooks), live ETA calculation, and `/reload` recovery.
 - `UI.lua` — Draggable in-flight HUD frame, progress bar with dynamic stop markers and hover tooltips, "Request Stop" button, preview mode, and scrollable route export popup.
 - `Options.lua` — Native Blizzard Settings panel (modern `Settings` API with legacy `InterfaceOptions` fallback).
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
