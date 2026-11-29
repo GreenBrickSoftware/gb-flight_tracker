@@ -124,7 +124,7 @@ local function HandleSlashCommand(input)
 	local command, arg = trimmed:match("^(%S*)%s*(.*)$")
 	command = (command or ""):lower()
 
-	if command == "" then
+	if command == "" or command == "options" or command == "settings" or command == "config" then
 		if ns.OpenOptions then
 			ns.OpenOptions()
 		end

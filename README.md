@@ -14,7 +14,7 @@ A lightweight, library-free World of Warcraft addon that tracks flight path prog
 - **Automatic route learning & built-in seed fallback**: Checks your personal `SavedVariables` (`GBFlightTrackerDB`) first and falls back to pre-recorded seed timings in `DefaultRoutes.lua` (`ns.DefaultRoutes`) when a route has not yet been flown. First-time unseeded routes show elapsed time and `"Learning..."`, and all routes continue learning and refining automatically in `SavedVariables` when flown.
 - **In-game route export**: Run `/gbft export` (or click **Export Learned Routes** in Settings) to open a scrollable copyable modal with your learned timings formatted as deterministic, ready-to-paste `DefaultRoutes.lua` entries (`["From -> To"] = 123,`).
 - **"Request Stop" button**: Prominent in-flight button calling `TaxiRequestEarlyLanding()` to land at the next flight master, cleanly transitioning to `"Stopping at next..."` once active (and staying synchronized if early landing is triggered via Blizzard UI or macro).
-- **Native Blizzard Settings panel & slash commands**: Pure Lua with zero external libraries (no Ace3 or LibStub); supports both the modern `Settings` API and legacy `InterfaceOptions` fallback under **Options → AddOns → GB Flight Tracker**.
+- **Native Blizzard Settings panel & slash commands**: Pure Lua with zero external libraries (no Ace3 or LibStub); groups under **Options → AddOns → GreenBrickSoftware → GB Flight Tracker** using the modern `Settings` API with legacy `InterfaceOptions` fallback.
 
 ## Installation
 
@@ -33,7 +33,7 @@ New-Item -ItemType SymbolicLink -Path "C:\Program Files (x86)\World of Warcraft\
 ## Usage
 
 ### Blizzard Settings Panel
-Open **Game Menu (Esc) → Options → AddOns → GB Flight Tracker** (or run `/gbft` / `/flighttracker`):
+Open **Game Menu (Esc) → Options → AddOns → GreenBrickSoftware → GB Flight Tracker** (or run `/gbft` / `/gbft options` / `/flighttracker`):
 
 - **Enable GB Flight Tracker while in flight**: Toggle automatic display while on a flight path.
 - **Lock tracker frame** / **Unlock / Preview**: Toggle between in-flight-only mode and the draggable multi-hop preview frame.
@@ -74,7 +74,7 @@ Test in **Retail** and **Classic Forever / Classic Era**:
 3. **First-Time Flight Learning**: Take an unrecorded flight path and confirm the tracker appears on takeoff, displays `"Learning..."` with elapsed time and stop markers on multi-hop routes, and hides on landing while saving the duration to `GBFlightTrackerDB`.
 4. **Repeat Flight, Hover Tooltips & Stop Markers**: Open the flight map and hover over known single-hop, multi-hop, partially known, and unknown destinations to verify `GameTooltip` shows accurate travel times (and omits unknown `0s` times). Take the flight path again and verify both **Next Stop** remaining time and **Total** remaining time count down accurately, with intermediate stop markers updating from upcoming → next → passed.
 5. **Request Stop (Early Landing)**: On a multi-hop flight, click **Request Stop** and confirm the button updates to `"Stopping at next..."` (disabled), the target stop highlights amber, total remaining adjusts to that stop, and the player lands at the next flight master without corrupting the full-route timing.
-6. **Reload Recovery, Export & Settings**: Run `/reload` mid-flight to verify the tracker restores seamlessly; on the ground, run `/gbft export` (and click **Export Learned Routes** in **Esc → Options → AddOns → GB Flight Tracker**) to confirm the scrollable popup opens with ready-to-paste `DefaultRoutes.lua` entries, and verify all toggles, scale slider, Reset Position, and Clear Learned Routes stay in sync.
+6. **Reload Recovery, Export & Settings**: Run `/reload` mid-flight to verify the tracker restores seamlessly; on the ground, run `/gbft export` (and click **Export Learned Routes** in **Esc → Options → AddOns → GreenBrickSoftware → GB Flight Tracker**) to confirm the scrollable popup opens with ready-to-paste `DefaultRoutes.lua` entries, and verify all toggles, scale slider, Reset Position, and Clear Learned Routes stay in sync.
 
 ## Project Structure
 

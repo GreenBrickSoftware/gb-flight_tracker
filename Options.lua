@@ -258,16 +258,135 @@ local function BuildOptionsPanel()
 	return panel
 end
 
+local PARENT_CATEGORY_NAME = "GreenBrickSoftware"
+
+local function RegisterAddonInRegistry(registry, title, description)
+	registry.addons = registry.addons or {}
+	for i = 1, #registry.addons do
+		local entry = registry.addons[i]
+		if type(entry) == "table" and entry.name == title then
+			entry.description = description or entry.description
+			return
+		elseif entry == title then
+			registry.addons[i] = { name = title, description = description }
+			return
+		end
+	end
+	registry.addons[#registry.addons + 1] = {
+		name = title,
+		description = description,
+	}
+end
+
+local function RefreshParentAddonList(registry, listFontString)
+	if not listFontString then
+		return
+	end
+	local entries = {}
+	if type(registry.addons) == "table" then
+		for i = 1, #registry.addons do
+			local item = registry.addons[i]
+			if type(item) == "table" and type(item.name) == "string" then
+				entries[#entries + 1] = item
+			elseif type(item) == "string" then
+				entries[#entries + 1] = { name = item }
+			end
+		end
+	end
+	table.sort(entries, function(a, b)
+		return a.name < b.name
+	end)
+
+	if #entries == 0 then
+		listFontString:SetText("Expand GreenBrickSoftware in the left sidebar to configure installed addons.")
+		return
+	end
+
+	local lines = { "Installed GreenBrickSoftware AddOns:" }
+	for i = 1, #entries do
+		local e = entries[i]
+		if e.description and e.description ~= "" then
+			lines[#lines + 1] = string.format("  - %s: %s", e.name, e.description)
+		else
+			lines[#lines + 1] = "  - " .. e.name
+		end
+	end
+	listFontString:SetText(table.concat(lines, "\n"))
+end
+
+local function BuildParentOverviewPanel(registry)
+	local parentFrame = CreateFrame("Frame", "GreenBrickSoftwareOptionsPanel", UIParent)
+	parentFrame.name = PARENT_CATEGORY_NAME
+
+	local title = parentFrame:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+	title:SetPoint("TOPLEFT", 16, -16)
+	title:SetText(PARENT_CATEGORY_NAME)
+
+	local subtitle = parentFrame:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+	subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
+	subtitle:SetText("Suite of lightweight World of Warcraft addons.")
+
+	local hint = parentFrame:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+	hint:SetPoint("TOPLEFT", subtitle, "BOTTOMLEFT", 0, -8)
+	hint:SetText("Expand GreenBrickSoftware in the AddOns list to configure each addon.")
+
+	local addonsList = parentFrame:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+	addonsList:SetPoint("TOPLEFT", hint, "BOTTOMLEFT", 0, -16)
+	addonsList:SetJustifyH("LEFT")
+	parentFrame.addonsList = addonsList
+
+	local function RefreshParent()
+		RefreshParentAddonList(registry, addonsList)
+	end
+
+	parentFrame:SetScript("OnShow", RefreshParent)
+	parentFrame.refresh = RefreshParent
+	registry.refreshParent = RefreshParent
+	RefreshParent()
+
+	return parentFrame
+end
+
 function ns.InitOptions()
 	local panel = BuildOptionsPanel()
 	ns.optionsPanel = panel
 
+	_G.GBAddonSettings = _G.GBAddonSettings or {}
+	local registry = _G.GBAddonSettings
+	RegisterAddonInRegistry(registry, ns.TITLE, "In-flight progress tracker, stop markers, hover travel times, and early landing.")
+
 	if Settings and Settings.RegisterCanvasLayoutCategory and Settings.RegisterAddOnCategory then
-		local category = Settings.RegisterCanvasLayoutCategory(panel, panel.name)
-		Settings.RegisterAddOnCategory(category)
-		ns.settingsCategory = category
+		if Settings.RegisterCanvasLayoutSubcategory then
+			if not registry.parentCategory then
+				local parentFrame = registry.parentFrame or BuildParentOverviewPanel(registry)
+				local parentCategory = Settings.RegisterCanvasLayoutCategory(parentFrame, PARENT_CATEGORY_NAME)
+				Settings.RegisterAddOnCategory(parentCategory)
+				registry.parentCategory = parentCategory
+				registry.parentFrame = parentFrame
+			end
+
+			local subCategory = Settings.RegisterCanvasLayoutSubcategory(registry.parentCategory, panel, panel.name)
+			Settings.RegisterAddOnCategory(subCategory)
+			ns.settingsCategory = subCategory
+		else
+			local category = Settings.RegisterCanvasLayoutCategory(panel, panel.name)
+			Settings.RegisterAddOnCategory(category)
+			ns.settingsCategory = category
+		end
 	elseif type(InterfaceOptions_AddCategory) == "function" then
+		if not registry.legacyParentFrame then
+			local legacyParentFrame = registry.parentFrame or BuildParentOverviewPanel(registry)
+			legacyParentFrame.name = PARENT_CATEGORY_NAME
+			InterfaceOptions_AddCategory(legacyParentFrame)
+			registry.legacyParentFrame = legacyParentFrame
+			registry.parentFrame = legacyParentFrame
+		end
+		panel.parent = PARENT_CATEGORY_NAME
 		InterfaceOptions_AddCategory(panel)
+	end
+
+	if type(registry.refreshParent) == "function" then
+		registry.refreshParent()
 	end
 
 	ns.RefreshOptions()
