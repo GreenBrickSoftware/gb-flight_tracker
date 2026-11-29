@@ -75,6 +75,33 @@ function ns.FormatTime(seconds)
 	return string.format("%d:%02d", mins, secs)
 end
 
+function ns.FormatDurationWords(seconds)
+	if type(seconds) ~= "number" or seconds ~= seconds or seconds <= 0 then
+		return nil
+	end
+	local total = math.floor(seconds + 0.5)
+	if total <= 0 then
+		return nil
+	end
+	local hours = math.floor(total / 3600)
+	local mins = math.floor((total % 3600) / 60)
+	local secs = total % 60
+	if hours > 0 then
+		if secs > 0 then
+			return string.format("%dh %dm %ds", hours, mins, secs)
+		elseif mins > 0 then
+			return string.format("%dh %dm", hours, mins)
+		end
+		return string.format("%dh", hours)
+	elseif mins > 0 then
+		if secs > 0 then
+			return string.format("%dm %ds", mins, secs)
+		end
+		return string.format("%dm", mins)
+	end
+	return string.format("%ds", secs)
+end
+
 function ns.Print(msg)
 	print("|cff33cc66" .. ns.TITLE .. ":|r " .. tostring(msg))
 end

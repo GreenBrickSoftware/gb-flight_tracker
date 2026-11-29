@@ -10,6 +10,9 @@ local activeFlight = nil
 local monitorFrame = nil
 local updateAccumulator = 0
 local hooksInstalled = false
+local classicTooltipHooked = false
+local retailMixinHooked = false
+local hookedRetailPins = setmetatable({}, { __mode = "k" })
 local callingEarlyLanding = false
 
 local function GetNow()
@@ -489,8 +492,142 @@ local function OnMonitorUpdate(_, elapsed)
 	end
 end
 
-local function OnMonitorEvent(_, event, arg1)
-	if event == "TAXIMAP_OPENED" then
+local function IsGameTooltipUsable()
+	if not GameTooltip then
+		return false
+	end
+	if GameTooltip.IsForbidden and GameTooltip:IsForbidden() then
+		return false
+	end
+	return type(GameTooltip.AddLine) == "function" and type(GameTooltip.Show) == "function"
+end
+
+function ns.AppendFlightTimeTooltip(slot)
+	if ns.db and not ns.db.enabled then
+		return false
+	end
+	if type(slot) ~= "number" or slot <= 0 then
+		return false
+	end
+	if not IsGameTooltipUsable() or not ns.GetRouteTooltipInfo then
+		return false
+	end
+
+	if (not taxiSnapshot or taxiSnapshot.numNodes == 0) and ns.CaptureTaxiMapNodes then
+		taxiSnapshot = ns.CaptureTaxiMapNodes()
+	end
+
+	local info = ns.GetRouteTooltipInfo(slot, taxiSnapshot)
+	if not info or not info.text then
+		return false
+	end
+
+	if info.status == "known" then
+		GameTooltip:AddLine(info.text, 0.25, 0.85, 0.45)
+		GameTooltip:Show()
+		return true
+	elseif info.status == "partial" then
+		GameTooltip:AddLine(info.text, 0.95, 0.78, 0.30)
+		GameTooltip:Show()
+		return true
+	end
+
+	return false
+end
+
+local function OnTaxiNodeButtonEnter(button)
+	if type(button) ~= "table" or type(button.GetID) ~= "function" then
+		return
+	end
+	local ok, slot = pcall(button.GetID, button)
+	if ok and type(slot) == "number" and slot > 0 then
+		ns.AppendFlightTimeTooltip(slot)
+	end
+end
+
+local function ExtractRetailPinSlot(pin)
+	if type(pin) ~= "table" then
+		return nil
+	end
+	if type(pin.taxiNodeData) == "table" and type(pin.taxiNodeData.slotIndex) == "number" then
+		return pin.taxiNodeData.slotIndex
+	end
+	if type(pin.slotIndex) == "number" then
+		return pin.slotIndex
+	end
+	if type(pin.GetID) == "function" then
+		local ok, id = pcall(pin.GetID, pin)
+		if ok and type(id) == "number" and id > 0 then
+			return id
+		end
+	end
+	return nil
+end
+
+local function OnRetailFlightMapPinEnter(pin)
+	local slot = ExtractRetailPinSlot(pin)
+	if slot then
+		ns.AppendFlightTimeTooltip(slot)
+	end
+end
+
+local function TryHookClassicTaxiTooltip()
+	if classicTooltipHooked or type(hooksecurefunc) ~= "function" then
+		return
+	end
+	if type(TaxiNodeOnButtonEnter) == "function" then
+		classicTooltipHooked = true
+		hooksecurefunc("TaxiNodeOnButtonEnter", OnTaxiNodeButtonEnter)
+	end
+end
+
+local function HookExistingRetailPins()
+	if type(FlightMapFrame) ~= "table" or type(FlightMapFrame.EnumerateAllPins) ~= "function" then
+		return
+	end
+	local okIter, iter, state, init = pcall(FlightMapFrame.EnumerateAllPins, FlightMapFrame)
+	if not okIter or type(iter) ~= "function" then
+		return
+	end
+	local mixinMethod = type(FlightMap_FlightPointPinMixin) == "table" and FlightMap_FlightPointPinMixin.OnMouseEnter or nil
+	for pin in iter, state, init do
+		if type(pin) == "table" and not hookedRetailPins[pin] and ExtractRetailPinSlot(pin) then
+			if type(pin.OnMouseEnter) == "function" then
+				-- Skip if already sharing the hooked mixin method
+				if not (retailMixinHooked and mixinMethod and pin.OnMouseEnter == mixinMethod) then
+					hookedRetailPins[pin] = true
+					hooksecurefunc(pin, "OnMouseEnter", OnRetailFlightMapPinEnter)
+				end
+			elseif type(pin.HookScript) == "function" then
+				hookedRetailPins[pin] = true
+				pcall(pin.HookScript, pin, "OnEnter", OnRetailFlightMapPinEnter)
+			end
+		end
+	end
+end
+
+local function TryHookRetailFlightMap()
+	if type(hooksecurefunc) ~= "function" then
+		return
+	end
+	if not retailMixinHooked and type(FlightMap_FlightPointPinMixin) == "table" and type(FlightMap_FlightPointPinMixin.OnMouseEnter) == "function" then
+		retailMixinHooked = true
+		hooksecurefunc(FlightMap_FlightPointPinMixin, "OnMouseEnter", OnRetailFlightMapPinEnter)
+	end
+	HookExistingRetailPins()
+end
+
+local function OnMonitorEvent(self, event, arg1)
+	if event == "ADDON_LOADED" then
+		if arg1 == "Blizzard_FlightMap" then
+			TryHookRetailFlightMap()
+			if retailMixinHooked then
+				self:UnregisterEvent("ADDON_LOADED")
+			end
+		end
+	elseif event == "TAXIMAP_OPENED" then
+		TryHookClassicTaxiTooltip()
+		TryHookRetailFlightMap()
 		if ns.CaptureTaxiMapNodes then
 			taxiSnapshot = ns.CaptureTaxiMapNodes()
 		end
@@ -533,8 +670,14 @@ function ns.InitTracker()
 		end
 	end
 
+	TryHookClassicTaxiTooltip()
+	TryHookRetailFlightMap()
+
 	if not monitorFrame then
 		monitorFrame = CreateFrame("Frame", "GBFlightTrackerMonitor", UIParent)
+		if not retailMixinHooked then
+			monitorFrame:RegisterEvent("ADDON_LOADED")
+		end
 		monitorFrame:RegisterEvent("TAXIMAP_OPENED")
 		monitorFrame:RegisterEvent("TAXIMAP_CLOSED")
 		monitorFrame:RegisterEvent("PLAYER_CONTROL_LOST")

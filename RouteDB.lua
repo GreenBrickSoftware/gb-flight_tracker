@@ -483,6 +483,7 @@ function ns.ResolveFlightPlan(route)
 	local legDurations = {}
 	local observedSum = 0
 	local observedCount = 0
+	local playerObservedCount = 0
 	local anyRecordCount = 0
 	local anyRecordSum = 0
 	local missingObservedIndices = {}
@@ -496,6 +497,9 @@ function ns.ResolveFlightPlan(route)
 				observedCount = observedCount + 1
 				observedSum = observedSum + rec.duration
 				legDurations[i] = rec.duration
+				if not rec.seeded then
+					playerObservedCount = playerObservedCount + 1
+				end
 			else
 				missingObservedIndices[#missingObservedIndices + 1] = i
 				legDurations[i] = rec.duration
@@ -506,14 +510,15 @@ function ns.ResolveFlightPlan(route)
 		end
 	end
 
-	local routeRec = ns.GetRouteRecord(route.routeKey)
+	local routeRec = (numLegs > 1) and ns.GetRouteRecord(route.routeKey) or nil
 	local known = false
 	local totalDuration = nil
 
 	if observedCount == numLegs then
-		-- All legs have observed durations
+		-- All legs have observed or seeded durations
 		known = true
-		if routeRec and observedSum > 0 then
+		local useRouteTotal = routeRec and observedSum > 0 and (not routeRec.seeded or playerObservedCount < numLegs)
+		if useRouteTotal then
 			local scale = routeRec.duration / observedSum
 			totalDuration = routeRec.duration
 			for i = 1, numLegs do
@@ -604,6 +609,73 @@ function ns.ResolveFlightPlan(route)
 		totalDuration = totalDuration,
 		legDurations = legDurations,
 		stopMarkers = stopMarkers,
+	}
+end
+
+function ns.GetRouteTooltipInfo(slot, taxiSnapshot)
+	local route = ns.BuildRouteForSlot(slot, taxiSnapshot)
+	if not route or not route.legs or #route.legs == 0 then
+		return nil
+	end
+
+	local plan = ns.ResolveFlightPlan(route)
+	local numHops = route.numHops or #route.legs
+	local numStops = math.max(0, numHops - 1)
+
+	if plan.known and type(plan.totalDuration) == "number" and plan.totalDuration >= MIN_VALID_DURATION then
+		local formatted = ns.FormatDurationWords and ns.FormatDurationWords(plan.totalDuration) or ns.FormatTime(plan.totalDuration)
+		if not formatted then
+			return nil
+		end
+		local text
+		if numStops == 1 then
+			text = string.format("Est. Flight Time: %s (1 stop)", formatted)
+		elseif numStops > 1 then
+			text = string.format("Est. Flight Time: %s (%d stops)", formatted, numStops)
+		else
+			text = string.format("Est. Flight Time: %s", formatted)
+		end
+		return {
+			status = "known",
+			duration = plan.totalDuration,
+			numStops = numStops,
+			unknownLegs = 0,
+			text = text,
+		}
+	end
+
+	local knownSum = 0
+	local knownLegs = 0
+	for i = 1, numHops do
+		local d = plan.legDurations and plan.legDurations[i]
+		if type(d) == "number" and d >= MIN_VALID_DURATION then
+			knownSum = knownSum + d
+			knownLegs = knownLegs + 1
+		end
+	end
+
+	local unknownLegs = numHops - knownLegs
+	if knownLegs > 0 and knownSum >= MIN_VALID_DURATION and unknownLegs > 0 then
+		local formatted = ns.FormatDurationWords and ns.FormatDurationWords(knownSum) or ns.FormatTime(knownSum)
+		if not formatted then
+			return nil
+		end
+		local legWord = unknownLegs == 1 and "unknown leg" or "unknown legs"
+		return {
+			status = "partial",
+			duration = knownSum,
+			numStops = numStops,
+			unknownLegs = unknownLegs,
+			text = string.format("Known Flight Time: %s+ (%d %s)", formatted, unknownLegs, legWord),
+		}
+	end
+
+	return {
+		status = "unknown",
+		duration = nil,
+		numStops = numStops,
+		unknownLegs = numHops,
+		text = nil,
 	}
 end
 
