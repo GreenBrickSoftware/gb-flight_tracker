@@ -1181,12 +1181,420 @@ function ns.FormatExportRoutes()
 	return table.concat(lines, "\n"), #legEntries, #routeEntries
 end
 
+local function NormalizeKeyPart(val)
+	local normalized = NormalizeNodeName(val)
+	if not normalized then
+		return nil
+	end
+	return normalized:lower()
+end
+
+local function NormalizeIDPart(val)
+	if type(val) == "number" then
+		local n = math.floor(val)
+		if n > 0 then
+			return tostring(n)
+		end
+		return nil
+	end
+	if type(val) == "string" then
+		local digits = val:match("^%s*(%d+)%s*$")
+		if digits and tonumber(digits) and tonumber(digits) > 0 then
+			return digits
+		end
+	end
+	return nil
+end
+
+function ns.FormatLocationName(zone, subZone, minimapZone)
+	local z = NormalizeNodeName(zone)
+	local sz = NormalizeNodeName(subZone)
+	local mz = NormalizeNodeName(minimapZone)
+	local sub = sz or mz
+	if sub and z then
+		if sub:lower() == z:lower() then
+			return z
+		end
+		return sub .. ", " .. z
+	end
+	return sub or z
+end
+
+local function FindNearestTaxiNodeOnMap(mapID, maxDistSq)
+	if type(mapID) ~= "number" or mapID <= 0 then
+		return nil
+	end
+	if not C_Map or type(C_Map.GetPlayerMapPosition) ~= "function" then
+		return nil
+	end
+	if not C_TaxiMap or type(C_TaxiMap.GetAllTaxiNodes) ~= "function" then
+		return nil
+	end
+
+	local okPos, pos = SafeCall(C_Map.GetPlayerMapPosition, mapID, "player")
+	if not okPos or type(pos) ~= "table" or type(pos.GetXY) ~= "function" then
+		return nil
+	end
+	local okXY, px, py = SafeCall(pos.GetXY, pos)
+	if not okXY or type(px) ~= "number" or type(py) ~= "number" or (px == 0 and py == 0) then
+		return nil
+	end
+
+	local okList, taxiNodes = SafeCall(C_TaxiMap.GetAllTaxiNodes, mapID)
+	if not okList or type(taxiNodes) ~= "table" then
+		return nil
+	end
+
+	local bestNode = nil
+	local bestDistSq = nil
+	for _, info in ipairs(taxiNodes) do
+		if type(info) == "table" and info.position and type(info.position.GetXY) == "function" then
+			local name = NormalizeNodeName(info.name)
+			if name then
+				local okNXY, nx, ny = SafeCall(info.position.GetXY, info.position)
+				if okNXY and type(nx) == "number" and type(ny) == "number" then
+					local dx = nx - px
+					local dy = ny - py
+					local distSq = dx * dx + dy * dy
+					if distSq <= maxDistSq and (not bestDistSq or distSq < bestDistSq) then
+						bestDistSq = distSq
+						bestNode = {
+							name = name,
+							shortName = ns.ShortNodeName(name),
+							x = nx,
+							y = ny,
+						}
+					end
+				end
+			end
+		end
+	end
+
+	return bestNode
+end
+
+local function FindNearestTaxiMapNodeForPlayer()
+	if not C_Map or type(C_Map.GetBestMapForUnit) ~= "function" then
+		return nil
+	end
+	if not C_TaxiMap or type(C_TaxiMap.GetAllTaxiNodes) ~= "function" then
+		return nil
+	end
+
+	local okMap, zoneMapID = SafeCall(C_Map.GetBestMapForUnit, "player")
+	if not okMap or type(zoneMapID) ~= "number" or zoneMapID <= 0 then
+		return nil
+	end
+
+	local continentMapID = nil
+	if type(C_Map.GetMapInfo) == "function" then
+		local current = zoneMapID
+		for _ = 1, 8 do
+			local okInfo, info = SafeCall(C_Map.GetMapInfo, current)
+			if not okInfo or type(info) ~= "table" then
+				break
+			end
+			if info.mapType == 2 then
+				continentMapID = current
+				break
+			end
+			if type(info.parentMapID) ~= "number" or info.parentMapID <= 0 or info.parentMapID == current then
+				break
+			end
+			current = info.parentMapID
+		end
+	end
+
+	if continentMapID then
+		local matched = FindNearestTaxiNodeOnMap(continentMapID, 0.001225)
+		if matched then
+			return matched
+		end
+	end
+
+	if zoneMapID ~= continentMapID then
+		local matched = FindNearestTaxiNodeOnMap(zoneMapID, 0.01)
+		if matched then
+			return matched
+		end
+	end
+
+	return nil
+end
+
+local function MatchNodeNameInList(nodeNames, targetLower)
+	if not targetLower then
+		return nil
+	end
+	local best = nil
+	for _, fullName in ipairs(nodeNames) do
+		local shortLower = ns.ShortNodeName(fullName):lower()
+		local fullLower = fullName:lower()
+		if shortLower == targetLower or fullLower == targetLower then
+			-- Prefer canonical "Subzone, Zone" node names when multiple match
+			if not best or (fullName:find(",", 1, true) and not best:find(",", 1, true)) then
+				best = fullName
+			end
+		end
+	end
+	return best
+end
+
+local function MatchKnownNodeByLocation(zone, subZone, minimapZone, taxiSnapshot)
+	local szLower = NormalizeKeyPart(subZone)
+	local mzLower = NormalizeKeyPart(minimapZone)
+	local zLower = NormalizeKeyPart(zone)
+	if not szLower and not mzLower and not zLower then
+		return nil
+	end
+
+	local targets = {}
+	if szLower then
+		targets[#targets + 1] = szLower
+	end
+	if mzLower and mzLower ~= szLower then
+		targets[#targets + 1] = mzLower
+	end
+	if zLower and zLower ~= szLower and zLower ~= mzLower then
+		targets[#targets + 1] = zLower
+	end
+
+	if type(taxiSnapshot) == "table" and type(taxiSnapshot.nodesBySlot) == "table" then
+		local snapNames = {}
+		local snapByName = {}
+		for _, node in pairs(taxiSnapshot.nodesBySlot) do
+			if type(node) == "table" and type(node.name) == "string" and not snapByName[node.name] then
+				snapByName[node.name] = node
+				snapNames[#snapNames + 1] = node.name
+			end
+		end
+		table.sort(snapNames)
+		for i = 1, #targets do
+			local matchedName = MatchNodeNameInList(snapNames, targets[i])
+			if matchedName and snapByName[matchedName] then
+				return CloneNode(snapByName[matchedName])
+			end
+		end
+	end
+
+	if ns.db and type(ns.db.legs) == "table" then
+		local knownSet = {}
+		local knownNames = {}
+		for fromName, destinations in pairs(ns.db.legs) do
+			if type(fromName) == "string" and not knownSet[fromName] then
+				knownSet[fromName] = true
+				knownNames[#knownNames + 1] = fromName
+			end
+			if type(destinations) == "table" then
+				for toName in pairs(destinations) do
+					if type(toName) == "string" and not knownSet[toName] then
+						knownSet[toName] = true
+						knownNames[#knownNames + 1] = toName
+					end
+				end
+			end
+		end
+		table.sort(knownNames)
+		for i = 1, #targets do
+			local matchedName = MatchNodeNameInList(knownNames, targets[i])
+			if matchedName then
+				return {
+					name = matchedName,
+					shortName = ns.ShortNodeName(matchedName),
+				}
+			end
+		end
+	end
+
+	return nil
+end
+
+function ns.ResolveDestinationNodeForLocation(zone, subZone, minimapZone, taxiSnapshot)
+	local nearest = FindNearestTaxiMapNodeForPlayer()
+	if nearest then
+		return nearest
+	end
+
+	local known = MatchKnownNodeByLocation(zone, subZone, minimapZone, taxiSnapshot)
+	if known then
+		return known
+	end
+
+	local formatted = ns.FormatLocationName(zone, subZone, minimapZone)
+	if not formatted then
+		return nil
+	end
+	return {
+		name = formatted,
+		shortName = ns.ShortNodeName(formatted),
+	}
+end
+
+local function BuildDedicatedKeyInfo(ctx)
+	local info = {
+		specificKeys = {},
+		npcKeys = {},
+		locationKey = nil,
+		optionKey = nil,
+		hasNpc = false,
+		isMultiOption = false,
+	}
+	if type(ctx) ~= "table" then
+		return info
+	end
+
+	local npcID = NormalizeIDPart(ctx.npcID)
+	local npcName = NormalizeKeyPart(ctx.npcName)
+	local optID = NormalizeIDPart(ctx.gossipOptionID)
+	local optText = NormalizeKeyPart(ctx.gossipOptionText)
+	local originKey = NormalizeKeyPart(ctx.originName)
+	local factionKey = NormalizeKeyPart(ctx.faction)
+
+	if optID then
+		info.optionKey = "id:" .. optID
+	elseif optText then
+		info.optionKey = "text:" .. optText
+	end
+
+	if type(ctx.numGossipOptions) == "number" and ctx.numGossipOptions > 1 then
+		info.isMultiOption = true
+	end
+
+	local npcParts = {}
+	if npcID then
+		npcParts[#npcParts + 1] = "id:" .. npcID
+	end
+	if npcName then
+		npcParts[#npcParts + 1] = "name:" .. npcName
+	end
+
+	if #npcParts > 0 then
+		info.hasNpc = true
+		for i = 1, #npcParts do
+			local npcPart = npcParts[i]
+			if optID then
+				info.specificKeys[#info.specificKeys + 1] = "npc:" .. npcPart .. "|optid:" .. optID
+			end
+			if optText then
+				info.specificKeys[#info.specificKeys + 1] = "npc:" .. npcPart .. "|opt:" .. optText
+			end
+			info.npcKeys[#info.npcKeys + 1] = "npc:" .. npcPart
+		end
+	end
+
+	if originKey then
+		if factionKey then
+			info.locationKey = "loc:" .. factionKey .. ":" .. originKey
+		else
+			info.locationKey = "loc:" .. originKey
+		end
+	end
+
+	return info
+end
+
+local function BuildRouteFromDedicatedRecord(rec)
+	if type(rec) ~= "table" then
+		return nil
+	end
+	local origin = NormalizeNodeName(rec.origin)
+	local dest = NormalizeNodeName(rec.dest)
+	if not origin or not dest or origin == dest then
+		return nil
+	end
+	return ns.BuildRouteFromStops({
+		{ name = origin },
+		{ name = dest },
+	})
+end
+
+function ns.LookupDedicatedRoute(ctx)
+	if not ns.db or type(ns.db.dedicatedRoutes) ~= "table" then
+		return nil
+	end
+	local store = ns.db.dedicatedRoutes
+	local info = BuildDedicatedKeyInfo(ctx)
+
+	for i = 1, #info.specificKeys do
+		local route = BuildRouteFromDedicatedRecord(store[info.specificKeys[i]])
+		if route then
+			return route
+		end
+	end
+
+	for i = 1, #info.npcKeys do
+		local rec = store[info.npcKeys[i]]
+		if type(rec) == "table" then
+			local optionMismatch = info.optionKey and rec.optionKey and rec.optionKey ~= info.optionKey
+			if not optionMismatch then
+				local route = BuildRouteFromDedicatedRecord(rec)
+				if route then
+					return route
+				end
+			end
+		end
+	end
+
+	if not info.hasNpc and info.locationKey then
+		local route = BuildRouteFromDedicatedRecord(store[info.locationKey])
+		if route then
+			return route
+		end
+	end
+
+	return nil
+end
+
+function ns.SaveDedicatedRoute(ctx, originName, destName)
+	if not ns.db or type(ctx) ~= "table" then
+		return false
+	end
+	local origin = NormalizeNodeName(originName)
+	local dest = NormalizeNodeName(destName)
+	if not origin or not dest or origin == dest then
+		return false
+	end
+
+	if type(ns.db.dedicatedRoutes) ~= "table" then
+		ns.db.dedicatedRoutes = {}
+	end
+	local store = ns.db.dedicatedRoutes
+	local info = BuildDedicatedKeyInfo(ctx)
+	local savedAny = false
+
+	local function WriteRecord(key)
+		store[key] = {
+			origin = origin,
+			dest = dest,
+			optionKey = info.optionKey,
+		}
+		savedAny = true
+	end
+
+	for i = 1, #info.specificKeys do
+		WriteRecord(info.specificKeys[i])
+	end
+
+	if info.hasNpc and (not info.isMultiOption or not info.optionKey) then
+		for i = 1, #info.npcKeys do
+			WriteRecord(info.npcKeys[i])
+		end
+	end
+
+	if not info.hasNpc and info.locationKey then
+		WriteRecord(info.locationKey)
+	end
+
+	return savedAny
+end
+
 function ns.ClearLearnedRoutes()
 	if not ns.db then
 		return
 	end
 	ns.db.legs = {}
 	ns.db.routes = {}
+	ns.db.dedicatedRoutes = {}
 	if ns.RefreshOptions then
 		ns.RefreshOptions()
 	end
