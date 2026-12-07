@@ -6,10 +6,14 @@ local MAX_RELOAD_GAP = 1800
 
 local taxiSnapshot = nil
 local pendingFlight = nil
+local gossipContext = nil
 local activeFlight = nil
 local monitorFrame = nil
 local updateAccumulator = 0
 local hooksInstalled = false
+local gossipSelectOptionHooked = false
+local gossipSelectByIndexHooked = false
+local legacyGossipHooked = false
 local classicTooltipHooked = false
 local retailMixinHooked = false
 local hookedRetailPins = setmetatable({}, { __mode = "k" })
@@ -32,15 +36,200 @@ local function GetEpoch()
 	return 0
 end
 
+local function SafeString(val)
+	if type(val) ~= "string" then
+		return nil
+	end
+	if type(issecretvalue) == "function" then
+		local okSecret, isSecret = pcall(issecretvalue, val)
+		if okSecret and isSecret then
+			return nil
+		end
+	end
+	if val == "" then
+		return nil
+	end
+	return val
+end
+
 local function SafeZoneName(fn)
 	if type(fn) ~= "function" then
 		return nil
 	end
 	local ok, result = pcall(fn)
-	if ok and type(result) == "string" and result ~= "" then
-		return result
+	if ok then
+		return SafeString(result)
 	end
 	return nil
+end
+
+local function IsPlayerUnit(unit)
+	if type(UnitIsPlayer) ~= "function" then
+		return false
+	end
+	local ok, isPlayer = pcall(UnitIsPlayer, unit)
+	return ok and isPlayer and true or false
+end
+
+local function SafeNPCName(unit)
+	if IsPlayerUnit(unit) or type(UnitName) ~= "function" then
+		return nil
+	end
+	local ok, name = pcall(UnitName, unit)
+	if ok then
+		return SafeString(name)
+	end
+	return nil
+end
+
+local function SafeNPCID(unit)
+	if IsPlayerUnit(unit) or type(UnitGUID) ~= "function" then
+		return nil
+	end
+	local ok, guid = pcall(UnitGUID, unit)
+	local str = ok and SafeString(guid) or nil
+	if not str then
+		return nil
+	end
+	local npcID = str:match("^%a+%-%d+%-%d+%-%d+%-%d+%-(%d+)%-")
+	if npcID then
+		return tonumber(npcID)
+	end
+	return nil
+end
+
+local function SafePlayerFaction()
+	if type(UnitFactionGroup) ~= "function" then
+		return nil
+	end
+	local ok, faction = pcall(UnitFactionGroup, "player")
+	if ok then
+		return SafeString(faction)
+	end
+	return nil
+end
+
+local function CaptureCurrentLocation()
+	local zone = SafeZoneName(GetZoneText)
+	local subZone = SafeZoneName(GetSubZoneText)
+	local minimapZone = SafeZoneName(GetMinimapZoneText)
+	local formatted = ns.FormatLocationName and ns.FormatLocationName(zone, subZone, minimapZone) or (subZone or minimapZone or zone)
+	return {
+		zone = zone,
+		subZone = subZone,
+		minimapZone = minimapZone,
+		name = formatted,
+	}
+end
+
+local function ReadGossipOptions()
+	if C_GossipInfo and type(C_GossipInfo.GetOptions) == "function" then
+		local ok, rawOptions = pcall(C_GossipInfo.GetOptions)
+		if ok and type(rawOptions) == "table" then
+			local options = {}
+			for i = 1, #rawOptions do
+				local opt = rawOptions[i]
+				if type(opt) == "table" then
+					local optID = type(opt.gossipOptionID) == "number" and opt.gossipOptionID or nil
+					local optText = SafeString(opt.name)
+					if optID or optText then
+						options[#options + 1] = {
+							index = i,
+							orderIndex = type(opt.orderIndex) == "number" and opt.orderIndex or nil,
+							id = optID,
+							text = optText,
+						}
+					end
+				end
+			end
+			return options
+		end
+	end
+
+	if type(GetGossipOptions) == "function" then
+		local results = { pcall(GetGossipOptions) }
+		if results[1] then
+			local options = {}
+			local idx = 0
+			for i = 2, #results, 2 do
+				idx = idx + 1
+				local text = SafeString(results[i])
+				if text then
+					options[#options + 1] = {
+						index = idx,
+						text = text,
+					}
+				end
+			end
+			return options
+		end
+	end
+
+	return {}
+end
+
+local function CloneDedicatedContext(ctx)
+	if type(ctx) ~= "table" then
+		return nil
+	end
+	return {
+		npcID = type(ctx.npcID) == "number" and ctx.npcID or nil,
+		npcName = SafeString(ctx.npcName),
+		gossipOptionID = type(ctx.gossipOptionID) == "number" and ctx.gossipOptionID or nil,
+		gossipOptionText = SafeString(ctx.gossipOptionText),
+		numGossipOptions = type(ctx.numGossipOptions) == "number" and ctx.numGossipOptions or nil,
+		originName = SafeString(ctx.originName),
+		faction = SafeString(ctx.faction),
+	}
+end
+
+local function HasFreshGossipContext(now)
+	if not gossipContext then
+		return false
+	end
+	if gossipContext.isOpen then
+		return true
+	end
+	return (now - (gossipContext.updatedAt or 0)) <= PENDING_TIMEOUT
+end
+
+local function BuildBoardingDedicatedContext(now)
+	local loc = CaptureCurrentLocation()
+	local liveNpcName = SafeNPCName("npc") or SafeNPCName("target")
+	local liveNpcID = SafeNPCID("npc") or SafeNPCID("target")
+	local faction = SafePlayerFaction()
+
+	local useGossip = HasFreshGossipContext(now)
+	if useGossip and not gossipContext.selectedAt and not gossipContext.isOpen then
+		if liveNpcID and gossipContext.npcID and liveNpcID ~= gossipContext.npcID then
+			useGossip = false
+		elseif liveNpcName and gossipContext.npcName and liveNpcName ~= gossipContext.npcName then
+			useGossip = false
+		end
+	end
+
+	if useGossip then
+		local originName = gossipContext.originName or loc.name
+		return {
+			npcID = gossipContext.npcID or liveNpcID,
+			npcName = gossipContext.npcName or liveNpcName,
+			gossipOptionID = gossipContext.selectedOptionID or gossipContext.soleOptionID,
+			gossipOptionText = gossipContext.selectedOptionText or gossipContext.soleOptionText,
+			numGossipOptions = gossipContext.numGossipOptions,
+			originName = originName,
+			faction = gossipContext.faction or faction,
+		}
+	end
+
+	return {
+		npcID = liveNpcID,
+		npcName = liveNpcName,
+		gossipOptionID = nil,
+		gossipOptionText = nil,
+		numGossipOptions = nil,
+		originName = loc.name,
+		faction = faction,
+	}
 end
 
 function ns.IsPlayerOnTaxi()
@@ -91,6 +280,7 @@ local function SaveReloadSnapshot(now)
 
 	ns.db.activeFlight = {
 		stops = stopList,
+		dedicatedContext = CloneDedicatedContext(activeFlight.dedicatedContext),
 		elapsedAtSave = math.max(0, now - activeFlight.startTime),
 		savedEpoch = GetEpoch(),
 		earlyLandingRequested = activeFlight.earlyLandingRequested and true or false,
@@ -122,8 +312,14 @@ local function TryRestoreReloadSnapshot(now)
 		route = ns.BuildRouteFromStops(snap.stops)
 	end
 
+	local dedicatedContext = CloneDedicatedContext(snap.dedicatedContext)
+	if not route and dedicatedContext and ns.LookupDedicatedRoute then
+		route = ns.LookupDedicatedRoute(dedicatedContext)
+	end
+
 	return {
 		route = route,
+		dedicatedContext = dedicatedContext,
 		startTime = now - (elapsedAtSave + gap),
 		earlyLandingRequested = snap.earlyLandingRequested and true or false,
 		earlyLandingStopIndex = snap.earlyLandingStopIndex,
@@ -366,12 +562,13 @@ local function OnExternalEarlyLanding()
 	end
 end
 
-local function StartFlight(now, restored)
+local function StartFlight(now, restored, isInitialLoad)
 	if activeFlight then
 		return
 	end
 
 	local route = nil
+	local dedicatedContext = nil
 	local startTime = now
 	local earlyRequested = false
 	local earlyStopIndex = nil
@@ -379,6 +576,7 @@ local function StartFlight(now, restored)
 
 	if restored then
 		route = restored.route
+		dedicatedContext = restored.dedicatedContext
 		startTime = restored.startTime or now
 		earlyRequested = restored.earlyLandingRequested and true or false
 		earlyStopIndex = restored.earlyLandingStopIndex
@@ -386,9 +584,15 @@ local function StartFlight(now, restored)
 	elseif pendingFlight and (now - pendingFlight.clickedAt) <= PENDING_TIMEOUT then
 		route = pendingFlight.route
 		startTime = now
+	elseif not isInitialLoad or HasFreshGossipContext(now) then
+		dedicatedContext = BuildBoardingDedicatedContext(now)
+		if dedicatedContext and ns.LookupDedicatedRoute then
+			route = ns.LookupDedicatedRoute(dedicatedContext)
+		end
 	end
 
 	pendingFlight = nil
+	gossipContext = nil
 
 	if not speedMultiplier and ns.GetFlightSpeedMultiplier then
 		speedMultiplier = ns.GetFlightSpeedMultiplier()
@@ -403,14 +607,23 @@ local function StartFlight(now, restored)
 		speedMultiplier = speedMultiplier,
 	}
 
+	local fallbackOrigin = nil
+	if dedicatedContext and dedicatedContext.originName then
+		fallbackOrigin = ns.ShortNodeName and ns.ShortNodeName(dedicatedContext.originName) or dedicatedContext.originName
+	end
+	if not fallbackOrigin then
+		fallbackOrigin = SafeZoneName(GetSubZoneText) or SafeZoneName(GetMinimapZoneText) or SafeZoneName(GetZoneText) or "Origin"
+	end
+
 	activeFlight = {
 		route = route,
+		dedicatedContext = dedicatedContext,
 		plan = plan,
 		startTime = startTime,
 		earlyLandingRequested = earlyRequested,
 		earlyLandingStopIndex = earlyStopIndex,
 		speedMultiplier = speedMultiplier,
-		fallbackOrigin = SafeZoneName(GetSubZoneText) or SafeZoneName(GetZoneText) or "Origin",
+		fallbackOrigin = fallbackOrigin,
 	}
 
 	SaveReloadSnapshot(now)
@@ -436,12 +649,37 @@ local function EndFlight(now)
 	end
 
 	local actualDuration = now - finished.startTime
-	if not IsPlayerDead() and finished.route and ns.RecordFlightCompletion then
+	if not IsPlayerDead() then
 		local zone = SafeZoneName(GetZoneText)
 		local subZone = SafeZoneName(GetSubZoneText)
-		local saved = ns.RecordFlightCompletion(finished, actualDuration, zone, subZone)
-		if saved and ns.RefreshOptions then
-			ns.RefreshOptions()
+		local minimapZone = SafeZoneName(GetMinimapZoneText)
+
+		if not finished.route and finished.dedicatedContext and not finished.earlyLandingRequested then
+			local originName = finished.dedicatedContext.originName or finished.fallbackOrigin
+			local destNode = ns.ResolveDestinationNodeForLocation
+				and ns.ResolveDestinationNodeForLocation(zone, subZone, minimapZone, taxiSnapshot)
+				or nil
+			if originName and destNode and destNode.name and ns.BuildRouteFromStops then
+				local builtRoute = ns.BuildRouteFromStops({
+					{ name = originName },
+					destNode,
+				})
+				if builtRoute then
+					finished.route = builtRoute
+				end
+			end
+		end
+
+		if finished.route and ns.RecordFlightCompletion then
+			local saved = ns.RecordFlightCompletion(finished, actualDuration, zone, subZone)
+			if saved then
+				if finished.dedicatedContext and not finished.earlyLandingRequested and ns.SaveDedicatedRoute then
+					ns.SaveDedicatedRoute(finished.dedicatedContext, finished.route.origin, finished.route.dest)
+				end
+				if ns.RefreshOptions then
+					ns.RefreshOptions()
+				end
+			end
 		end
 	end
 
@@ -467,7 +705,7 @@ function ns.RefreshActiveFlightSpeed()
 	end
 end
 
-local function SyncFlightState()
+local function SyncFlightState(isInitialLoad)
 	local now = GetNow()
 	local onTaxi = ns.IsPlayerOnTaxi()
 
@@ -476,12 +714,15 @@ local function SyncFlightState()
 		if not pendingFlight or (now - pendingFlight.clickedAt) > PENDING_TIMEOUT then
 			restored = TryRestoreReloadSnapshot(now)
 		end
-		StartFlight(now, restored)
+		StartFlight(now, restored, isInitialLoad)
 	elseif not onTaxi and activeFlight then
 		EndFlight(now)
 	elseif not onTaxi and not activeFlight then
 		if pendingFlight and (now - pendingFlight.clickedAt) > PENDING_TIMEOUT then
 			pendingFlight = nil
+		end
+		if gossipContext and not gossipContext.isOpen and (now - (gossipContext.updatedAt or 0)) > PENDING_TIMEOUT then
+			gossipContext = nil
 		end
 	end
 end
@@ -496,13 +737,97 @@ local function OnTakeTaxiNode(slot)
 			route = route,
 			clickedAt = GetNow(),
 		}
+		gossipContext = nil
 		updateAccumulator = 0
 	end
 end
 
+local function CaptureGossipContext(isOpen)
+	local now = GetNow()
+	local loc = CaptureCurrentLocation()
+	local options = ReadGossipOptions()
+	local soleOpt = (#options == 1) and options[1] or nil
+	gossipContext = {
+		npcName = SafeNPCName("npc") or SafeNPCName("target"),
+		npcID = SafeNPCID("npc") or SafeNPCID("target"),
+		options = options,
+		numGossipOptions = #options,
+		soleOptionID = soleOpt and soleOpt.id or nil,
+		soleOptionText = soleOpt and soleOpt.text or nil,
+		selectedOptionID = nil,
+		selectedOptionText = nil,
+		selectedAt = nil,
+		originName = loc.name,
+		faction = SafePlayerFaction(),
+		isOpen = isOpen and true or false,
+		updatedAt = now,
+	}
+end
+
+local function OnGossipOptionSelected(optionID, optionIndex)
+	local now = GetNow()
+	if not gossipContext or (not gossipContext.isOpen and (now - (gossipContext.updatedAt or 0)) > PENDING_TIMEOUT) then
+		CaptureGossipContext(true)
+	end
+
+	local matchedID = type(optionID) == "number" and optionID or nil
+	local matchedText = nil
+	if type(gossipContext.options) == "table" then
+		for i = 1, #gossipContext.options do
+			local opt = gossipContext.options[i]
+			if matchedID and opt.id == matchedID then
+				matchedText = opt.text
+				break
+			elseif not matchedID and type(optionIndex) == "number" and opt.index == optionIndex then
+				matchedID = opt.id
+				matchedText = opt.text
+				break
+			end
+		end
+	end
+
+	gossipContext.selectedOptionID = matchedID or gossipContext.selectedOptionID
+	gossipContext.selectedOptionText = matchedText or gossipContext.selectedOptionText
+	gossipContext.selectedAt = now
+	gossipContext.updatedAt = now
+	updateAccumulator = 0
+end
+
+local function OnSelectGossipOptionByID(optionID)
+	OnGossipOptionSelected(optionID, nil)
+end
+
+local function OnSelectGossipOptionByIndex(index)
+	OnGossipOptionSelected(nil, index)
+end
+
+local function OnSelectGossipOptionLegacy(index)
+	OnGossipOptionSelected(nil, index)
+end
+
+local function TryHookGossipSelection()
+	if type(hooksecurefunc) ~= "function" then
+		return
+	end
+	if type(C_GossipInfo) == "table" then
+		if not gossipSelectOptionHooked and type(C_GossipInfo.SelectOption) == "function" then
+			gossipSelectOptionHooked = true
+			hooksecurefunc(C_GossipInfo, "SelectOption", OnSelectGossipOptionByID)
+		end
+		if not gossipSelectByIndexHooked and type(C_GossipInfo.SelectOptionByIndex) == "function" then
+			gossipSelectByIndexHooked = true
+			hooksecurefunc(C_GossipInfo, "SelectOptionByIndex", OnSelectGossipOptionByIndex)
+		end
+	end
+	if not legacyGossipHooked and type(SelectGossipOption) == "function" then
+		legacyGossipHooked = true
+		hooksecurefunc("SelectGossipOption", OnSelectGossipOptionLegacy)
+	end
+end
+
 local function OnMonitorUpdate(_, elapsed)
-	-- Fast exit when idle (not on taxi and no pending click)
-	if not activeFlight and not pendingFlight then
+	-- Fast exit when idle (not on taxi and no pending click or gossip interaction)
+	if not activeFlight and not pendingFlight and not gossipContext then
 		return
 	end
 
@@ -652,12 +977,23 @@ local function OnMonitorEvent(self, event, arg1)
 			end
 		end
 	elseif event == "TAXIMAP_OPENED" then
+		gossipContext = nil
 		TryHookClassicTaxiTooltip()
 		TryHookRetailFlightMap()
 		if ns.CaptureTaxiMapNodes then
 			taxiSnapshot = ns.CaptureTaxiMapNodes()
 		end
 	elseif event == "TAXIMAP_CLOSED" then
+		SyncFlightState()
+	elseif event == "GOSSIP_SHOW" then
+		TryHookGossipSelection()
+		CaptureGossipContext(true)
+	elseif event == "GOSSIP_CLOSED" then
+		if gossipContext then
+			gossipContext.isOpen = false
+			gossipContext.updatedAt = GetNow()
+			updateAccumulator = 0
+		end
 		SyncFlightState()
 	elseif event == "PLAYER_CONTROL_LOST" or event == "PLAYER_CONTROL_GAINED" then
 		SyncFlightState()
@@ -667,7 +1003,7 @@ local function OnMonitorEvent(self, event, arg1)
 		end
 	elseif event == "PLAYER_ENTERING_WORLD" then
 		if ns.IsPlayerOnTaxi() then
-			SyncFlightState()
+			SyncFlightState(true)
 		else
 			if activeFlight then
 				EndFlight(GetNow())
@@ -698,6 +1034,7 @@ function ns.InitTracker()
 
 	TryHookClassicTaxiTooltip()
 	TryHookRetailFlightMap()
+	TryHookGossipSelection()
 
 	if not monitorFrame then
 		monitorFrame = CreateFrame("Frame", "GBFlightTrackerMonitor", UIParent)
@@ -706,6 +1043,8 @@ function ns.InitTracker()
 		end
 		monitorFrame:RegisterEvent("TAXIMAP_OPENED")
 		monitorFrame:RegisterEvent("TAXIMAP_CLOSED")
+		monitorFrame:RegisterEvent("GOSSIP_SHOW")
+		monitorFrame:RegisterEvent("GOSSIP_CLOSED")
 		monitorFrame:RegisterEvent("PLAYER_CONTROL_LOST")
 		monitorFrame:RegisterEvent("PLAYER_CONTROL_GAINED")
 		monitorFrame:RegisterEvent("UNIT_FLAGS")
@@ -716,5 +1055,5 @@ function ns.InitTracker()
 	end
 
 	-- Handle /reload or late addon load while already in flight
-	SyncFlightState()
+	SyncFlightState(true)
 end

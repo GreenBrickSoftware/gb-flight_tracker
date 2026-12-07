@@ -25,6 +25,7 @@ ns.DEFAULTS = {
 	},
 	legs = {},
 	routes = {},
+	dedicatedRoutes = {},
 	activeFlight = nil,
 }
 
